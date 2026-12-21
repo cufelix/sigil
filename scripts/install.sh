@@ -3,6 +3,19 @@
 # the library goes to /opt/sigil, and a drop-in tells fprintd to load it from there.
 set -eu
 cd "$(dirname "$0")/.."
+
+# On Debian, Ubuntu, Mint and relatives, get what the build needs
+if command -v apt-get >/dev/null; then
+    missing=
+    for package in fprintd libpam-fprintd git meson ninja-build gcc pkg-config libglib2.0-dev-bin \
+        libgusb-dev libgudev-1.0-dev libssl-dev libpixman-1-dev libcairo2-dev python3-gi; do
+        dpkg-query -W -f '${Status}' "$package" 2>/dev/null | grep -q "ok installed" ||
+            missing="$missing $package"
+    done
+    # shellcheck disable=SC2086
+    [ -z "$missing" ] || { sudo apt-get update; sudo apt-get install -y $missing; }
+fi
+
 scripts/build.sh
 
 lib=.work/release/libfprint/libfprint-2.so.2.0.0

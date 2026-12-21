@@ -1,8 +1,14 @@
-# sigil
+# sigil: Linux fingerprint driver for Egis / LighTuning 1c7a:0584
 
-**Fingerprint login on Linux for the Egis / LighTuning `1c7a:0584` sensor** (Acer Swift 14 and others), with a machine-checked protocol core.
+**Touch ID style login on Linux for the Egis (LighTuning) `1c7a:0584` fingerprint reader**, as found in the Acer Swift 14. Works with `fprintd`, `sudo` and the lock screen, next to Windows Hello, with a machine-checked protocol core.
 
-![demo](docs/demo.gif)
+```sh
+git clone https://github.com/cufelix/sigil && sigil/scripts/install.sh && sigil enroll
+```
+
+![Terminal demo: checking the fingerprint sensor, enrolling a finger (simulated), and the proofs](docs/demo.gif)
+
+[Demo as video](docs/demo.mp4)
 
 This sensor does not work with released versions of libfprint. Without Microsoft's Secure Device Connection Protocol (SDCP) it goes through the motions of enrolling a finger and then silently forgets it. sigil is a set of patches for libfprint that makes it work, installed next to your distribution's files instead of over them.
 
@@ -19,8 +25,10 @@ This sensor does not work with released versions of libfprint. Without Microsoft
 |---|---|
 | Tested on real hardware | Acer Swift SF14-51, sensor firmware 9050.2.4.15, Linux Mint 22.2, fprintd 1.94.3 |
 | Handshake, authentication of the sensor, cancelling, unplugging | tested on the sensor, [see the log](docs/hardware-test.md) |
-| Using a finger that Windows had enrolled | works on the sensor, as reported by its owner |
-| Enrolling a full template, also next to one of Windows | tested by replaying the recorded traffic of a sibling sensor (`1c7a:0582`). **Not yet confirmed with a finger on `0584`** |
+| Enrolling full templates, also next to those of Windows | works on the sensor: 7 fingers enrolled, 3 of them known to Windows before |
+| Unlocking the screen with a finger | works on the sensor (Cinnamon) |
+| Rejecting a wrong finger, waking up from real suspend | **not yet confirmed with a finger**, only by tests |
+| Known issue | the sensor once dropped off the USB bus while a finger was being enrolled and came back by itself. The cause is not known. If the sensor is reported as already claimed after that, close the settings window and run `sudo systemctl restart fprintd` |
 
 Other sensors of the family (`0582`, `0586`, `0587`, `05a1`, ...) are handled by the same driver, but I have none of them to test.
 
@@ -31,17 +39,18 @@ Check that you have the sensor: `lsusb -d 1c7a:0584`
 On Ubuntu 24.04, Linux Mint 22 and their relatives:
 
 ```sh
-sudo apt install fprintd libpam-fprintd git meson ninja-build gcc pkg-config \
-  libgusb-dev libgudev-1.0-dev libssl-dev libpixman-1-dev libcairo2-dev \
-  libgirepository1.0-dev gobject-introspection python3-gi
-git clone https://github.com/cufelix/sigil && cd sigil
-scripts/install.sh
+git clone https://github.com/cufelix/sigil
+sigil/scripts/install.sh      # gets the packages it needs, builds, asks for your password
 sigil doctor
 ```
 
+On other distributions, first install fprintd with its PAM module, git, meson, ninja, a C compiler, PyGObject, and the development files of GUsb, GUdev, OpenSSL, pixman and cairo.
+
 The only things added to your system are `/opt/sigil`, a link in `/usr/local/bin` and a [drop-in](https://www.freedesktop.org/software/systemd/man/latest/systemd.unit.html) that tells `fprintd` where to find the library. This build only contains the driver for this family of sensors.
 
-`scripts/uninstall.sh` removes it all again.
+The chip has room for 10 templates, and those of Windows count too.
+
+`scripts/uninstall.sh` removes it all again, except for packages.
 
 ## Use
 
@@ -86,6 +95,7 @@ More in [proofs/README.md](proofs/README.md).
 ## Check it yourself
 
 ```sh
+sudo apt install libgirepository1.0-dev gobject-introspection umockdev libumockdev-dev gir1.2-gusb-1.0 valgrind cbmc
 scripts/build.sh test
 meson test -C .work/build fpi-sdcp egismoc   # unit tests, replay of a real sensor
 proofs/run.sh                                # needs cbmc, takes about 8 minutes

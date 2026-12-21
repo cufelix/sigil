@@ -32,4 +32,10 @@ The same day, after the change that makes the sensor learn a finger even if Wind
 
 The owner of the laptop has enrolled a finger that Windows knew (one touch, sharing the template of Windows) and reports that it is recognized, but only if it is placed about the same way each time. That is why sigil no longer settles for that template.
 
-Still to be done: enroll a full template on `0584`, next to the one of Windows; reject a wrong finger; really suspend the computer at the lock screen.
+After the change, the owner enrolled 7 fingers through `sigil` and Fingwit. All of them have a template of their own on the sensor, 3 of them next to one that Windows had made. With the 3 of Windows that fills the sensor: an eighth finger was refused with "storage is full".
+
+The lock screen of Cinnamon was then unlocked once without a password. The log says so: `gkr-pam: no password is available for user`.
+
+While another finger was being enrolled, the sensor disconnected from USB twice and came back within a second each time. fprintd kept running, but the settings window still held the old device, so that everything else got "already claimed" until fprintd was restarted. The cause is not known.
+
+Still to be done: reject a wrong finger; really suspend the computer at the lock screen; find out why the sensor disconnected.

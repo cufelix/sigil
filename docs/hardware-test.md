@@ -24,4 +24,12 @@ Also:
 - Uninstalling went back to the libfprint of the distribution, and installing again worked.
 - The list of templates on the sensor (3, enrolled by another operating system) was the same before and after all of this.
 
-Still to be done, as it takes a finger: enroll, match, reject a wrong finger, and really suspend the computer at the lock screen.
+## Version that enrolls full templates
+
+The same day, after the change that makes the sensor learn a finger even if Windows knows it: `sudo python3 tests/stress.py 50 3` and `tests/suspend.py 3` pass, and there still are 3 templates.
+
+## With a finger
+
+The owner of the laptop has enrolled a finger that Windows knew (one touch, sharing the template of Windows) and reports that it is recognized, but only if it is placed about the same way each time. That is why sigil no longer settles for that template.
+
+Still to be done: enroll a full template on `0584`, next to the one of Windows; reject a wrong finger; really suspend the computer at the lock screen.

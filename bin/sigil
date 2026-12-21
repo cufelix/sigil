@@ -19,16 +19,21 @@ FINGERS = [f"{side}-{name}" for side in ("right", "left")
 HINTS = {
     "retry-scan": "Not quite, touch again",
     "swipe-too-short": "Too short, hold a little longer",
-    "finger-not-centered": "Move your finger to the center",
+    "finger-not-centered": "Too far off, a little closer to the center",
     "remove-and-retry": "Lift your finger and touch again",
     "duplicate": "This finger is already enrolled",
     "data-full": "The sensor has no room left. Delete a finger here or in Windows",
     "no-match": "That finger does not match",
     "match": "It is you",
     "completed": "Done, this finger can be used now",
-    "stage-passed": "Good, lift and touch again",
     "disconnected": "The sensor went away",
 }
+
+# The sensor sees a small part of the finger at a time. The more parts it has seen, the
+# less it matters how the finger is placed later on.
+PLACES = ("flat, in the middle", "flat, in the middle", "a little to the left",
+          "a little to the right", "with the tip", "further down, towards the joint",
+          "rolled onto its left edge", "rolled onto its right edge", "the way you usually do")
 
 PRINT = r'''
         .-""""""-.
@@ -176,6 +181,10 @@ def hint(status):
     return "The sensor reported: " + status
 
 
+def place(done, total):
+    return PLACES[min(done * len(PLACES) // max(total, 1), len(PLACES) - 1)]
+
+
 def enroll(args):
     with Sensor(args.user) as sensor:
         total = max(sensor.property("num-enroll-stages"), 1)
@@ -183,12 +192,18 @@ def enroll(args):
         draw(0, total, f"Touch the sensor with your {args.finger.replace('-', ' ')}", True)
 
         def progress(status):
-            nonlocal done
+            nonlocal done, total
             if status == "enroll-stage-passed":
+                # the sensor may want more or fewer touches than the driver expected
+                total = max(sensor.property("num-enroll-stages"), 1)
                 done = min(done + 1, total)
-            elif status == "enroll-completed":
-                done = total
-            draw(done, total, hint(status))
+                message = f"{done} of {total}. Lift, then touch {place(done, total)}"
+                draw(done, total, message if done < total else "Storing it")
+            elif status == "enroll-completed" and done < total:
+                draw(total, total, "Done, but the sensor kept the template of Windows. "
+                     "Enroll the finger again there to improve it")
+            else:
+                draw(done, total, hint(status))
 
         status = sensor.run("EnrollStart", "EnrollStop", GLib.Variant("(s)", (args.finger,)),
                             "EnrollStatus", progress)
@@ -284,7 +299,7 @@ def demo(_args):
     draw(0, 20, title, True)
     for stage in range(1, 21):
         time.sleep(0.25)
-        draw(stage, 20, title + (": stage %d of 20" % stage))
+        draw(stage, 20, f"{title}: {stage} of 20, {place(stage, 20)}")
     return 0
 
 

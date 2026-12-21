@@ -18,3 +18,7 @@ commands8               PROVED  6 claims, all reachable
 commands9               PROVED  6 claims, all reachable
 commands10              PROVED  6 claims, all reachable
 delete_policy           PROVED  1 claims, all reachable
+capture                 PROVED  7 claims, all reachable
+mark_round_trip         PROVED  4 claims, all reachable
+mark_parse              PROVED  4 claims, all reachable
+accepts                 PROVED  2 claims, all reachable

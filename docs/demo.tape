@@ -42,4 +42,4 @@ Type "# replay of a real 1c7a:0582, and forged handshakes"
 Enter
 Type "meson test -C .work/build fpi-sdcp egismoc | grep -E 'OK|FAIL'"
 Enter
-Sleep 9s
+Sleep 14s

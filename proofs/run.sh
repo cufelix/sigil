@@ -38,3 +38,7 @@ for n in 1 2 3 4 5 6 7 8 9 10; do
     prove commands 321 "$flags" "-DN_IDS=$n"
 done
 prove delete_policy 1
+prove capture 9
+prove mark_round_trip 66
+prove mark_parse 66
+prove accepts 33

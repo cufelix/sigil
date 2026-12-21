@@ -3,16 +3,33 @@ From: cufelix <cufelix@users.noreply.github.com>
 Date: Mon, 21 Dec 2026 03:29:43 +0100
 Subject: [PATCH] feat: allow SDCP drivers to connect for each action
 
-Also add a way to enroll a finger using the print that is already on the device, and do not hand unknown prints to callers which would delete them.
+Also support fingers of which the device already holds a template, do not hand unknown prints to callers which would delete them, and do not lose a print that was stored just before the cancellation of its enrollment.
 
 Claude-Session: https://claude.ai/code/session_016qAn6XTUJVra7WJufpRUkG
 ---
- libfprint/fpi-sdcp-device.c | 132 +++++++++++++++++++++++++++---------
- libfprint/fpi-sdcp-device.h |  10 +++
- 2 files changed, 110 insertions(+), 32 deletions(-)
+ libfprint/fpi-device.c      |   4 +
+ libfprint/fpi-sdcp-device.c | 184 ++++++++++++++++++++++++++++--------
+ libfprint/fpi-sdcp-device.h |  17 ++++
+ tests/test-fpi-device.c     |  32 +++++++
+ 4 files changed, 199 insertions(+), 38 deletions(-)
 
+diff --git a/libfprint/fpi-device.c b/libfprint/fpi-device.c
+index 191d9ab8..9ff7fcde 100644
+--- a/libfprint/fpi-device.c
++++ b/libfprint/fpi-device.c
+@@ -1015,6 +1015,10 @@ fp_device_task_return_in_idle_cb (gpointer user_data)
+       break;
+ 
+     case FP_DEVICE_TASK_RETURN_OBJECT:
++      /* A print that was enrolled may be stored on the device already. If a late
++       * cancellation hid it from the caller then nobody could delete it. */
++      if (action == FPI_DEVICE_ACTION_ENROLL)
++        g_task_set_check_cancellable (task, FALSE);
+       g_task_return_pointer (task, g_steal_pointer (&data->result),
+                              g_object_unref);
+       break;
 diff --git a/libfprint/fpi-sdcp-device.c b/libfprint/fpi-sdcp-device.c
-index 82384dc7..f75afb1f 100644
+index 82384dc7..a8469a5d 100644
 --- a/libfprint/fpi-sdcp-device.c
 +++ b/libfprint/fpi-sdcp-device.c
 @@ -183,6 +183,9 @@ fpi_sdcp_device_open (FpSdcpDevice *self)
@@ -182,33 +199,30 @@ index 82384dc7..f75afb1f 100644
  }
  
  /**
-@@ -765,6 +787,46 @@ fpi_sdcp_device_enroll_commit_complete (FpSdcpDevice *self,
+@@ -765,6 +787,60 @@ fpi_sdcp_device_enroll_commit_complete (FpSdcpDevice *self,
    fpi_device_enroll_complete (FP_DEVICE (self), g_object_ref (print), NULL);
  }
  
 +/**
-+ * fpi_sdcp_device_enroll_existing:
++ * fpi_sdcp_device_enroll_verify_known:
 + * @self: a #FpSdcpDevice fingerprint device
 + * @nonce: (transfer none): The nonce that was sent to the device
 + * @id: (transfer none): the ID of the matching print as reported by the device
 + * @mac: (transfer none): MAC authenticating the message
 + * @error: (out): #GError in case the return value is %FALSE
 + *
-+ * Use a print that already is on the device for the current enroll operation,
-+ * instead of storing a second template of the same finger. The driver has to
-+ * complete the operation using fpi_device_enroll_complete().
++ * Check the claim of the device that it knows the finger which is being enrolled.
 + *
 + * Returns: %TRUE if the device proved that the finger matches @id
 + */
 +gboolean
-+fpi_sdcp_device_enroll_existing (FpSdcpDevice *self,
-+                                 GBytes       *nonce,
-+                                 GBytes       *id,
-+                                 GBytes       *mac,
-+                                 GError      **error)
++fpi_sdcp_device_enroll_verify_known (FpSdcpDevice *self,
++                                     GBytes       *nonce,
++                                     GBytes       *id,
++                                     GBytes       *mac,
++                                     GError      **error)
 +{
 +  g_autoptr(GBytes) application_secret = NULL;
-+  FpPrint *print;
 +
 +  g_return_val_if_fail (FP_IS_SDCP_DEVICE (self), FALSE);
 +  g_return_val_if_fail (fpi_device_get_current_action (FP_DEVICE (self)) == FPI_DEVICE_ACTION_ENROLL, FALSE);
@@ -216,20 +230,86 @@ index 82384dc7..f75afb1f 100644
 +  fpi_sdcp_device_get_application_secret (self, &application_secret);
 +  g_return_val_if_fail (application_secret != NULL, FALSE);
 +
-+  if (!fpi_sdcp_verify_identify (application_secret, nonce, id, mac, error))
-+    return FALSE;
++  return fpi_sdcp_verify_identify (application_secret, nonce, id, mac, error);
++}
++
++/**
++ * fpi_sdcp_device_enroll_adopt:
++ * @self: a #FpSdcpDevice fingerprint device
++ * @id: (transfer none): an ID that fpi_sdcp_device_enroll_verify_known() accepted
++ *
++ * Complete the current enroll operation using a print that already is on the
++ * device, instead of storing a template.
++ */
++void
++fpi_sdcp_device_enroll_adopt (FpSdcpDevice *self,
++                              GBytes       *id)
++{
++  FpPrint *print;
++
++  g_return_if_fail (FP_IS_SDCP_DEVICE (self));
++  g_return_if_fail (fpi_device_get_current_action (FP_DEVICE (self)) == FPI_DEVICE_ACTION_ENROLL);
 +
 +  fpi_device_get_enroll_data (FP_DEVICE (self), &print);
 +  fpi_sdcp_device_set_print_id (print, id);
 +  fpi_print_set_type (print, FPI_PRINT_SDCP);
 +  fpi_print_set_device_stored (print, TRUE);
-+  return TRUE;
++  fpi_device_enroll_complete (FP_DEVICE (self), g_object_ref (print), NULL);
 +}
 +
  /**
   * fpi_sdcp_device_identify_retry:
   * @self: a #FpSdcpDevice fingerprint device
-@@ -905,8 +967,14 @@ fpi_sdcp_device_identify_complete (FpSdcpDevice *self,
+@@ -796,20 +872,26 @@ fpi_sdcp_device_identify_retry (FpSdcpDevice *self,
+ }
+ 
+ /**
+- * fpi_sdcp_device_identify_complete:
++ * fpi_sdcp_device_identify_complete_as:
+  * @self: a #FpSdcpDevice fingerprint device
+  * @id: (transfer none): the ID as reported by the device
+  * @mac: (transfer none): MAC authenticating the message
++ * @print_id: (transfer none): the ID of the print that @id stands for
+  * @error: (transfer full): #GError if an error occured
+  *
+  * Called when device is done with the identification routine. The
+  * returned ID may be %NULL if none of the in-device templates matched.
++ *
++ * A device may hold several templates of one finger. @print_id then is the ID
++ * that the print got when it was enrolled; it is up to the driver to make sure
++ * that both belong together.
+  */
+ void
+-fpi_sdcp_device_identify_complete (FpSdcpDevice *self,
+-                                   GBytes       *id,
+-                                   GBytes       *mac,
+-                                   GError       *error)
++fpi_sdcp_device_identify_complete_as (FpSdcpDevice *self,
++                                      GBytes       *id,
++                                      GBytes       *mac,
++                                      GBytes       *print_id,
++                                      GError       *error)
+ {
+   FpSdcpDevicePrivate *priv = fp_sdcp_device_get_instance_private (self);
+ 
+@@ -822,6 +904,7 @@ fpi_sdcp_device_identify_complete (FpSdcpDevice *self,
+ 
+   g_return_if_fail (action == FPI_DEVICE_ACTION_IDENTIFY || action == FPI_DEVICE_ACTION_VERIFY);
+   g_return_if_fail (priv->identify_nonce);
++  g_return_if_fail (!id || print_id);
+ 
+   if (error)
+     {
+@@ -869,7 +952,7 @@ fpi_sdcp_device_identify_complete (FpSdcpDevice *self,
+   fpi_print_set_device_stored (identified_print, FALSE);
+ 
+   /* Attach the ID to the print */
+-  fpi_sdcp_device_set_print_id (identified_print, id);
++  fpi_sdcp_device_set_print_id (identified_print, print_id);
+ 
+ 
+   /* The surrounding API expects a match/no-match against a given set. */
+@@ -905,12 +988,37 @@ fpi_sdcp_device_identify_complete (FpSdcpDevice *self,
              }
          }
  
@@ -246,8 +326,31 @@ index 82384dc7..f75afb1f 100644
        fpi_device_identify_complete (FP_DEVICE (self), NULL);
      }
  }
+ 
++/**
++ * fpi_sdcp_device_identify_complete:
++ * @self: a #FpSdcpDevice fingerprint device
++ * @id: (transfer none): the ID as reported by the device
++ * @mac: (transfer none): MAC authenticating the message
++ * @error: (transfer full): #GError if an error occured
++ *
++ * Like fpi_sdcp_device_identify_complete_as(), for devices which have a single
++ * template per print.
++ */
++void
++fpi_sdcp_device_identify_complete (FpSdcpDevice *self,
++                                   GBytes       *id,
++                                   GBytes       *mac,
++                                   GError       *error)
++{
++  fpi_sdcp_device_identify_complete_as (self, id, mac, id, error);
++}
++
+ /**
+  * fpi_sdcp_device_get_print_id:
+  * @print: an SDCP device #FpPrint
 diff --git a/libfprint/fpi-sdcp-device.h b/libfprint/fpi-sdcp-device.h
-index de0c814a..4f2c229b 100644
+index de0c814a..afca3d67 100644
 --- a/libfprint/fpi-sdcp-device.h
 +++ b/libfprint/fpi-sdcp-device.h
 @@ -76,6 +76,10 @@ G_DEFINE_AUTOPTR_CLEANUP_FUNC (FpiSdcpClaim, fpi_sdcp_claim_free)
@@ -269,18 +372,81 @@ index de0c814a..4f2c229b 100644
  
    void          (*open)          (FpSdcpDevice *sdcp_device);
    void          (*connect)       (FpSdcpDevice *sdcp_device);
-@@ -172,6 +177,11 @@ void fpi_sdcp_device_get_identify_data (FpSdcpDevice *self,
+@@ -172,12 +177,24 @@ void fpi_sdcp_device_get_identify_data (FpSdcpDevice *self,
                                          GBytes      **nonce);
  void fpi_sdcp_device_set_identify_data (FpSdcpDevice *self,
                                          GBytes       *nonce);
-+gboolean fpi_sdcp_device_enroll_existing (FpSdcpDevice *self,
-+                                          GBytes       *nonce,
-+                                          GBytes       *id,
-+                                          GBytes       *mac,
-+                                          GError      **error);
++gboolean fpi_sdcp_device_enroll_verify_known (FpSdcpDevice *self,
++                                              GBytes       *nonce,
++                                              GBytes       *id,
++                                              GBytes       *mac,
++                                              GError      **error);
++void fpi_sdcp_device_enroll_adopt (FpSdcpDevice *self,
++                                   GBytes       *id);
  void fpi_sdcp_device_identify_retry (FpSdcpDevice *self,
                                       GError       *error);
  void fpi_sdcp_device_identify_complete (FpSdcpDevice *self,
+                                         GBytes       *id,
+                                         GBytes       *mac,
+                                         GError       *error);
++void fpi_sdcp_device_identify_complete_as (FpSdcpDevice *self,
++                                           GBytes       *id,
++                                           GBytes       *mac,
++                                           GBytes       *print_id,
++                                           GError       *error);
+ 
+ void fpi_sdcp_device_get_print_id (FpPrint *print,
+                                    GBytes **id);
+diff --git a/tests/test-fpi-device.c b/tests/test-fpi-device.c
+index 33013bc7..cde04dfc 100644
+--- a/tests/test-fpi-device.c
++++ b/tests/test-fpi-device.c
+@@ -983,6 +983,37 @@ test_driver_enroll (void)
+   g_assert (out_print == template_print);
+ }
+ 
++static void
++test_driver_enroll_cancelled_too_late_vfunc (FpDevice *device)
++{
++  FpPrint *print;
++
++  /* The print is stored by now, so the caller has to learn about it */
++  fpi_device_get_enroll_data (device, &print);
++  fpi_print_set_type (print, FPI_PRINT_RAW);
++  g_cancellable_cancel (g_object_get_data (G_OBJECT (device), "test-cancellable"));
++  fpi_device_enroll_complete (device, g_object_ref (print), NULL);
++}
++
++static void
++test_driver_enroll_cancelled_too_late (void)
++{
++  g_autoptr(FpAutoResetClass) dev_class = auto_reset_device_class ();
++  g_autoptr(GError) error = NULL;
++  g_autoptr(GCancellable) cancellable = g_cancellable_new ();
++  g_autoptr(FpAutoCloseDevice) device = NULL;
++  g_autoptr(FpPrint) out_print = NULL;
++
++  dev_class->enroll = test_driver_enroll_cancelled_too_late_vfunc;
++  device = auto_close_fake_device_new ();
++  g_object_set_data (G_OBJECT (device), "test-cancellable", cancellable);
++  out_print = fp_device_enroll_sync (device, fp_print_new (device), cancellable,
++                                     NULL, NULL, &error);
++
++  g_assert_no_error (error);
++  g_assert_nonnull (out_print);
++}
++
+ static void
+ test_driver_enroll_error (void)
+ {
+@@ -3436,6 +3467,7 @@ main (int argc, char *argv[])
+   g_test_add_func ("/driver/close/error", test_driver_close_error);
+   g_test_add_func ("/driver/enroll", test_driver_enroll);
+   g_test_add_func ("/driver/enroll/error", test_driver_enroll_error);
++  g_test_add_func ("/driver/enroll/cancelled-too-late", test_driver_enroll_cancelled_too_late);
+   g_test_add_func ("/driver/enroll/error/no_print", test_driver_enroll_error_no_print);
+   g_test_add_func ("/driver/enroll/progress", test_driver_enroll_progress);
+   g_test_add_func ("/driver/enroll/update_nbis", test_driver_enroll_update_nbis);
 -- 
 2.43.0
 

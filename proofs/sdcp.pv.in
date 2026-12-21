@@ -11,6 +11,7 @@
  *   NO_SIGNATURES   the claim is not verified
  *   NO_PINNING      prints are not bound to the sensor that enrolled them
  *   REUSE_SESSION   several identify actions share one connection
+ *   NO_ALIAS_PROOF  the ID of a second template is believed without its MAC
  *)
 free c: channel.
 
@@ -36,7 +37,7 @@ fun master(element, bitstring, bitstring): bitstring.
 fun application(bitstring): bitstring.
 fun hash(bitstring): bitstring.
 fun mac(bitstring, label, bitstring, bitstring): bitstring.
-const connect, identify: label.
+const connect, identify, enroll: label.
 const c001, zero: bitstring.
 
 fun key2bs(pkey): bitstring [data, typeConverter].
@@ -44,6 +45,9 @@ fun key2bs(pkey): bitstring [data, typeConverter].
 (* host_random identifies the connection *)
 event DeviceMatch(bitstring, bitstring).
 event HostAccept(bitstring, bitstring).
+(* the same finger, during enrollment and later on: own ID, ID that was matched *)
+event Enrolled(bitstring, bitstring, bitstring).
+event Unlock(bitstring, bitstring, bitstring).
 
 (* Q1: whenever the host accepts a finger, the owner's sensor has matched that very
  *     template, in that very connection, and once for each time that it is accepted *)
@@ -57,10 +61,40 @@ query r: bitstring, id: bitstring;
 (* Q3: sanity check, has to be false: the host does accept at times *)
 query r: bitstring, id: bitstring; event(HostAccept(r, id)).
 
+(* Q4: a finger unlocks a print if the sensor has matched the template that was made
+ *     when it was enrolled, or else one that the sensor had matched back then already *)
+query r: bitstring, own: bitstring, id: bitstring, r_e: bitstring;
+  event(Unlock(r, own, id)) ==>
+    (event(DeviceMatch(r, id)) &&
+     (id = own || (event(Enrolled(r_e, own, id)) && event(DeviceMatch(r_e, id))))).
+
+(* Q5: sanity check, has to be false: other templates than the own one do unlock *)
+query r: bitstring, own: bitstring, id: bitstring;
+  event(Unlock(r, own, id)) ==> id = own.
+
+(* What the host has stored: own ID, alias. Private, as root owns it *)
+table prints(bitstring, bitstring).
+
 let Accept(s: bitstring, r_h: bitstring) =
   in(c, (id: bitstring, m: bitstring));
   if m = mac(s, identify, zero, id) then
-  event HostAccept(r_h, id).
+  event HostAccept(r_h, id);
+  get prints(own, alias) in
+  if id = own || id = alias then
+  event Unlock(r_h, own, id).
+
+(* Enrolling a finger which the sensor knows. The new ID is derived from the session
+ * and is public. If the finger is not known then the print has no alias, which here
+ * is an alias that is the same as its own ID. *)
+let Enroll(s: bitstring, r_h: bitstring) =
+  in(c, (nonce: bitstring, alias: bitstring, m: bitstring));
+  let own = mac(s, enroll, nonce, zero) in
+  out(c, own);
+#ifndef NO_ALIAS_PROOF
+  if m = mac(s, identify, zero, alias) then
+#endif
+  event Enrolled(r_h, own, alias);
+  insert prints(own, alias).
 
 let Host(pk_ca: pkey, enrolled_with: pkey) =
   new a: exponent;
@@ -79,9 +113,9 @@ let Host(pk_ca: pkey, enrolled_with: pkey) =
   if pk_d = enrolled_with then
 #endif
 #ifdef REUSE_SESSION
-  !Accept(s, r_h).
+  (!Accept(s, r_h) | Enroll(s, r_h)).
 #else
-  Accept(s, r_h).
+  (Accept(s, r_h) | Enroll(s, r_h)).
 #endif
 
 let Sensor(pk_m: pkey, cert: bitstring, pk_d: pkey, f: exponent, h_f: bitstring,

@@ -8,8 +8,9 @@ This sensor does not work with released versions of libfprint. Without Microsoft
 
 - **Works with what you have.** `fprintd`, GNOME and KDE settings, Linux Mint's Fingwit, `sudo` and the lock screen all use it as is.
 - **Checks that the sensor is genuine.** Each time a finger is requested, the sensor has to prove its identity with a certificate chain that ends at Microsoft, and then sign the match with a key that exists for this one request.
+- **Learns the whole finger.** Enrolling takes as many touches as the sensor asks for, about 20, and `sigil enroll` tells you where to put the finger for each: middle, sides, tip, edges.
 - **Knows your sensor.** A print is bound to the key of the sensor that enrolled it. Another one, even of the same model, is refused.
-- **Leaves Windows alone.** Fingers enrolled with Windows Hello live on the same chip. sigil does not delete them. If you enroll a finger that Windows already knows, it is used right away, after a single touch. Removing it in Windows then removes it here too.
+- **Leaves Windows alone.** Fingers enrolled with Windows Hello live on the same chip. sigil does not delete them. If you enroll a finger that Windows already knows, sigil still has the sensor learn it from scratch, and from then on accepts either template. Deleting the finger here only erases the one that sigil made.
 - **Proven where it counts.** See [what is proven, and what is not](#what-is-proven-and-what-is-not).
 
 ## Status
@@ -18,7 +19,8 @@ This sensor does not work with released versions of libfprint. Without Microsoft
 |---|---|
 | Tested on real hardware | Acer Swift SF14-51, sensor firmware 9050.2.4.15, Linux Mint 22.2, fprintd 1.94.3 |
 | Handshake, authentication of the sensor, cancelling, unplugging | tested on the sensor, [see the log](docs/hardware-test.md) |
-| Enrolling and matching a finger | tested by replaying the recorded traffic of a sibling sensor (`1c7a:0582`). **Not yet confirmed with a finger on `0584`** |
+| Using a finger that Windows had enrolled | works on the sensor, as reported by its owner |
+| Enrolling a full template, also next to one of Windows | tested by replaying the recorded traffic of a sibling sensor (`1c7a:0582`). **Not yet confirmed with a finger on `0584`** |
 
 Other sensors of the family (`0582`, `0586`, `0587`, `05a1`, ...) are handled by the same driver, but I have none of them to test.
 
@@ -44,13 +46,15 @@ The only things added to your system are `/opt/sigil`, a link in `/usr/local/bin
 ## Use
 
 ```sh
-sigil enroll                      # right index finger
+sigil enroll                      # right index finger, again to replace it
 sigil enroll left-index-finger
 sigil verify
 sigil list
 sigil delete left-index-finger
 sigil doctor                      # checks everything from the USB port to PAM
 ```
+
+If a finger is only recognized when you place it just so, run `sigil enroll` again and follow the directions. Should the sensor refuse to learn a finger that Windows knows, sigil falls back to the template of Windows, and says so when it can tell. In that case enroll the finger again in Windows.
 
 Then turn on fingerprint login. **Keep a root shell open while you do this**, so that you can undo it.
 
@@ -63,17 +67,18 @@ Your password keeps working. After a reboot you may still have to type it once: 
 
 "Proven" means that a tool has covered every possible case within the stated bounds, not that many cases were tried.
 
-**The protocol** ([model](proofs/sdcp.pv.in), checked with ProVerif). For an attacker who controls the USB cable, can forge, drop and replay every message, and opens any number of connections and owns the same model of sensor: when the host accepts a finger, the sensor that enrolled it has matched that very template, during that connection, once per acceptance.
+**The protocol** ([model](proofs/sdcp.pv.in), checked with ProVerif). For an attacker who controls the USB cable, can forge, drop and replay every message, and opens any number of connections and owns the same model of sensor: when the host accepts a finger, the sensor that enrolled it has matched that very template, during that connection, once per acceptance. A second template is only accepted for a finger if the sensor has proven, while that finger was being enrolled, that it matches.
 
-**The parser** ([proofs](proofs/proto.c), checked with CBMC on the [C file](patches/0003-feat-rework-egismoc-for-shared-sensors.patch) that the driver is built from). For every response up to 4096 bytes: no access outside the buffer and no integer overflow. The parts of a handshake cover the message exactly. An error is never mistaken for "no fingers enrolled". The rule that decides about deletion only allows it for templates marked as enrolled by this computer.
+**The parser** ([proofs](proofs/proto.c), checked with CBMC on the [C file](patches/0003-feat-rework-egismoc-for-shared-sensors.patch) that the driver is built from). For every response up to 4096 bytes: no access outside the buffer and no integer overflow. The parts of a handshake cover the message exactly. An error is never mistaken for "no fingers enrolled". The rule that decides about deletion only allows it for templates marked as enrolled by this computer. An enrollment is complete if and only if the sensor has counted every touch it asked for, and bad touches never count. A match is accepted if and only if both the sensor and the template belong to the print.
 
-Both proofs have been shown to be able to fail. The model finds the attack when signature checks are removed, when prints are not bound to their sensor, or when connections are reused. Each claim about the parser is also checked for being reachable.
+Both proofs have been shown to be able to fail. The model finds the attack when signature checks are removed, when prints are not bound to their sensor, when connections are reused, or when a second template is taken on trust. Each claim about the parser is also checked for being reachable.
 
 **Not proven:**
 
-- *How well the sensor recognizes fingers.* Matching happens inside the chip, in closed firmware. Its error rates are up to the manufacturer.
+- *How well the sensor recognizes fingers.* Matching happens inside the chip, in closed firmware. Its error rates are up to the manufacturer. More touches from more angles should make it recognize you more often, but that is experience and not a theorem. If the sensor mistakes your finger for one that somebody else has enrolled in Windows, then theirs is accepted as well.
 - *The rest of the software:* the state machine of the driver, libfprint, OpenSSL, fprintd, PAM and the kernel. These parts are tested, not proven.
 - *That the model equals the code.* The model assumes perfect cryptography and honest firmware, and a person wrote it by reading the code.
+- *The other operating system.* Whoever has administrator rights in Windows on the same computer controls the sensor too, and could store a finger of theirs under the ID of yours. They could also just change the files of an unencrypted Linux.
 - *Enrolling.* The sensor that is connected while you enroll is the one that will be trusted. If somebody swapped it before that, you enroll with theirs.
 
 More in [proofs/README.md](proofs/README.md).

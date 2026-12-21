@@ -3,25 +3,33 @@ From: cufelix <cufelix@users.noreply.github.com>
 Date: Mon, 21 Dec 2026 03:29:43 +0100
 Subject: [PATCH] feat: rework egismoc for shared sensors
 
-Move all parsing into egismoc-proto.h where it can be model checked, open a new SDCP session for each action, bind prints to the sensor that enrolled them, leave prints of other operating systems alone and use them if they match, and report errors through a single path.
+Move all parsing into egismoc-proto.h where it can be model checked, open a new SDCP session for each action, bind prints to the sensor that enrolled them, leave prints of other operating systems alone, and report errors through a single path.
+
+Enroll a full template even if another operating system knows the finger already, and accept either of the two from then on. Follow the count of touches that the sensor reports.
 
 Claude-Session: https://claude.ai/code/session_016qAn6XTUJVra7WJufpRUkG
 ---
- libfprint/drivers/egismoc/egismoc-proto.h |  333 +++++++
- libfprint/drivers/egismoc/egismoc.c       | 1015 ++++++++-------------
- libfprint/drivers/egismoc/egismoc.h       |  102 +--
- tests/egismoc/custom.pcapng               |  Bin 88960 -> 115928 bytes
- tests/egismoc/custom.py                   |   25 +-
- tests/meson.build                         |    3 +
- 6 files changed, 748 insertions(+), 730 deletions(-)
+ libfprint/drivers/egismoc/egismoc-proto.h     |  506 ++++++++
+ libfprint/drivers/egismoc/egismoc.c           | 1156 +++++++----------
+ libfprint/drivers/egismoc/egismoc.h           |  105 +-
+ .../virtual-device.cpython-312.pyc            |  Bin 0 -> 92750 bytes
+ .../__pycache__/virtual-image.cpython-312.pyc |  Bin 0 -> 29752 bytes
+ .../__pycache__/virtual-sdcp.cpython-312.pyc  |  Bin 0 -> 8771 bytes
+ tests/egismoc/custom.pcapng                   |  Bin 88960 -> 207760 bytes
+ tests/egismoc/custom.py                       |   81 +-
+ tests/meson.build                             |    3 +
+ 9 files changed, 1044 insertions(+), 807 deletions(-)
  create mode 100644 libfprint/drivers/egismoc/egismoc-proto.h
+ create mode 100644 tests/__pycache__/virtual-device.cpython-312.pyc
+ create mode 100644 tests/__pycache__/virtual-image.cpython-312.pyc
+ create mode 100644 tests/__pycache__/virtual-sdcp.cpython-312.pyc
 
 diff --git a/libfprint/drivers/egismoc/egismoc-proto.h b/libfprint/drivers/egismoc/egismoc-proto.h
 new file mode 100644
-index 00000000..0264d4e5
+index 00000000..4e8e6db9
 --- /dev/null
 +++ b/libfprint/drivers/egismoc/egismoc-proto.h
-@@ -0,0 +1,333 @@
+@@ -0,0 +1,506 @@
 +/*
 + * Wire format of Egis Technology (LighTuning) Match-On-Chip sensors
 + *
@@ -251,6 +259,49 @@ index 00000000..0264d4e5
 +}
 +
 +/*
++ * How far the template of a new finger has come. After each good touch the sensor
++ * says how many it has merged into the template, and how many it wants in total.
++ */
++#define EGIS_MAX_CAPTURES 64
++
++typedef struct
++{
++  uint32_t done;
++  uint32_t total;
++} EgisProgress;
++
++typedef enum {
++  EGIS_CAPTURE_AGAIN,           /* this touch did not add anything */
++  EGIS_CAPTURE_ADDED,
++  EGIS_CAPTURE_COMPLETE,        /* the template may be stored */
++} EgisCapture;
++
++/* Requires done < total <= EGIS_MAX_CAPTURES, which holds until it is complete */
++static inline EgisCapture
++egis_capture_next (EgisProgress *progress, const uint8_t *buf, size_t len)
++{
++  uint32_t done = progress->done + 1;
++  uint32_t total = progress->total;
++
++  if (egis_status (buf, len) != EGIS_STATUS_OK)
++    return EGIS_CAPTURE_AGAIN;
++
++  /* Some sensors might not send the numbers, then we have to count */
++  if (len == EGIS_HEADER + 2 + EGIS_STATUS_SIZE)
++    {
++      done = buf[EGIS_HEADER];
++      total = buf[EGIS_HEADER + 1];
++    }
++
++  if (done <= progress->done || done > total || total > EGIS_MAX_CAPTURES)
++    return EGIS_CAPTURE_AGAIN;
++
++  progress->done = done;
++  progress->total = total;
++  return done == total ? EGIS_CAPTURE_COMPLETE : EGIS_CAPTURE_ADDED;
++}
++
++/*
 + * List of enrollment IDs; ID number i is at EGIS_HEADER + i * EGIS_ID_SIZE.
 + *
 + * An error must never look like an empty list: fprintd forgets each print that
@@ -355,8 +406,138 @@ index 00000000..0264d4e5
 +      return EGIS_DELETE_REFUSE;
 +    }
 +}
++
++/*
++ * The mark which is stored along with each print, as text:
++ *
++ *   egismoc:shared:<sensor>
++ *   egismoc:owned:<sensor>
++ *   egismoc:owned:<alias>:<sensor>
++ *
++ * <sensor> is the hash of the public key of the sensor. <alias> is the ID of a
++ * second template of the same finger, which another operating system has enrolled.
++ */
++#define EGIS_MARK_HOST "egismoc:owned:"
++#define EGIS_MARK_SHARED "egismoc:shared:"
++#define EGIS_HEX_SIZE (2 * EGIS_ID_SIZE)
++#define EGIS_MARK_MAX (sizeof (EGIS_MARK_HOST) + 2 * EGIS_HEX_SIZE + 1)
++
++typedef struct
++{
++  EgisOwner owner;
++  bool      has_alias;
++  uint8_t   alias[EGIS_ID_SIZE];
++  uint8_t   sensor[EGIS_HASH_SIZE];
++} EgisMark;
++
++static inline bool
++egis_equal (const uint8_t *a, const uint8_t *b, size_t len)
++{
++  for (size_t i = 0; i < len; i++)
++    if (a[i] != b[i])
++      return false;
++  return true;
++}
++
++static inline void
++egis_put_hex (char *out, const uint8_t *bytes)
++{
++  static const char digits[] = "0123456789abcdef";
++
++  for (size_t i = 0; i < EGIS_ID_SIZE; i++)
++    {
++      out[2 * i] = digits[bytes[i] >> 4];
++      out[2 * i + 1] = digits[bytes[i] & 0xf];
++    }
++}
++
++static inline bool
++egis_get_hex (uint8_t *bytes, const char *in)
++{
++  for (size_t i = 0; i < EGIS_HEX_SIZE; i++)
++    {
++      uint32_t digit;
++
++      if (in[i] >= '0' && in[i] <= '9')
++        digit = (uint32_t) (in[i] - '0');
++      else if (in[i] >= 'a' && in[i] <= 'f')
++        digit = (uint32_t) (in[i] - 'a') + 10;
++      else
++        return false;
++      bytes[i / 2] = (uint8_t) (i % 2 ? (bytes[i / 2] | digit) : digit << 4);
++    }
++  return true;
++}
++
++/* Returns the length without the final 0. @out has room for EGIS_MARK_MAX. */
++static inline size_t
++egis_build_mark (char *out, const EgisMark *mark)
++{
++  const char *prefix = mark->owner == EGIS_OWNER_HOST ? EGIS_MARK_HOST : EGIS_MARK_SHARED;
++  size_t len = 0;
++
++  for (; prefix[len]; len++)
++    out[len] = prefix[len];
++  if (mark->owner == EGIS_OWNER_HOST && mark->has_alias)
++    {
++      egis_put_hex (out + len, mark->alias);
++      len += EGIS_HEX_SIZE;
++      out[len++] = ':';
++    }
++  egis_put_hex (out + len, mark->sensor);
++  len += EGIS_HEX_SIZE;
++  out[len] = 0;
++  return len;
++}
++
++/* Anything but an exact mark has an unknown owner, so that it is never accepted */
++static inline void
++egis_parse_mark (const char *text, size_t len, EgisMark *mark)
++{
++  const size_t host = sizeof (EGIS_MARK_HOST) - 1;
++  const size_t shared = sizeof (EGIS_MARK_SHARED) - 1;
++
++  mark->owner = EGIS_OWNER_UNKNOWN;
++  mark->has_alias = false;
++
++  if (len == shared + EGIS_HEX_SIZE &&
++      egis_equal ((const uint8_t *) text, (const uint8_t *) EGIS_MARK_SHARED, shared))
++    {
++      if (egis_get_hex (mark->sensor, text + shared))
++        mark->owner = EGIS_OWNER_SHARED;
++    }
++  else if ((len == host + EGIS_HEX_SIZE || len == host + 2 * EGIS_HEX_SIZE + 1) &&
++           egis_equal ((const uint8_t *) text, (const uint8_t *) EGIS_MARK_HOST, host))
++    {
++      const bool has_alias = len != host + EGIS_HEX_SIZE;
++
++      if (has_alias && (text[host + EGIS_HEX_SIZE] != ':' ||
++                        !egis_get_hex (mark->alias, text + host)))
++        return;
++      if (!egis_get_hex (mark->sensor, text + len - EGIS_HEX_SIZE))
++        return;
++      mark->has_alias = has_alias;
++      mark->owner = EGIS_OWNER_HOST;
++    }
++}
++
++/*
++ * Does the template @matched, as reported by @sensor, stand for the print with ID
++ * @id? SDCP proves that some genuine sensor has matched @matched. An ID is no secret
++ * though, so somebody could try to store it in a genuine sensor of their own, together
++ * with their own finger. Hence only accept the very sensor that enrolled the print.
++ */
++static inline bool
++egis_accepts (const EgisMark *mark, const uint8_t *id,
++              const uint8_t *sensor, const uint8_t *matched)
++{
++  return mark->owner != EGIS_OWNER_UNKNOWN &&
++         egis_equal (mark->sensor, sensor, EGIS_HASH_SIZE) &&
++         (egis_equal (matched, id, EGIS_ID_SIZE) ||
++          (mark->has_alias && egis_equal (matched, mark->alias, EGIS_ID_SIZE)));
++}
 diff --git a/libfprint/drivers/egismoc/egismoc.c b/libfprint/drivers/egismoc/egismoc.c
-index 736730da..14eff12e 100644
+index 736730da..a0e70e72 100644
 --- a/libfprint/drivers/egismoc/egismoc.c
 +++ b/libfprint/drivers/egismoc/egismoc.c
 @@ -31,6 +31,7 @@
@@ -379,7 +560,7 @@ index 736730da..14eff12e 100644
 -  gint64          wait_finger_start;
    GCancellable   *interrupt_cancellable;
 -  gboolean        dev_init_done;
-+  gchar          *sensor_id; /* hash of the public key of the connected sensor */
++  guint8          sensor_id[EGIS_HASH_SIZE]; /* hash of the public key of the connected sensor */
 +  gboolean        committing;
  };
  
@@ -389,11 +570,30 @@ index 736730da..14eff12e 100644
  G_DEFINE_TYPE (FpiDeviceEgisMoc, fpi_device_egismoc, FP_TYPE_SDCP_DEVICE);
  
  static const FpIdEntry egismoc_id_table[] = {
-@@ -81,38 +85,17 @@ typedef struct egismoc_identify_print
+@@ -73,46 +77,35 @@ typedef struct egismoc_command_data
+ 
+ typedef struct egismoc_enroll_print
+ {
+-  FpPrint *print;
+-  int      stage;
++  FpPrint     *print;
++  EgisProgress progress;
++  GBytes      *known_id; /* template of another operating system, if there is one */
+ } EnrollPrint;
+ 
++static void
++enroll_print_free (EnrollPrint *enroll_print)
++{
++  g_clear_pointer (&enroll_print->known_id, g_bytes_unref);
++  g_free (enroll_print);
++}
++
+ typedef struct egismoc_identify_print
  {
    GBytes *id;
    GBytes *mac;
 -  GError *error;
++  GBytes *print_id; /* the print that it stands for */
 +  gboolean retry;
  } IdentifyPrint;
  
@@ -415,6 +615,7 @@ index 736730da..14eff12e 100644
 -  return result;
 +  g_clear_pointer (&identify_print->id, g_bytes_unref);
 +  g_clear_pointer (&identify_print->mac, g_bytes_unref);
++  g_clear_pointer (&identify_print->print_id, g_bytes_unref);
 +  g_free (identify_print);
  }
  
@@ -434,7 +635,7 @@ index 736730da..14eff12e 100644
  
  static void
  egismoc_task_ssm_done (FpiSsm   *ssm,
-@@ -125,8 +108,9 @@ egismoc_task_ssm_done (FpiSsm   *ssm,
+@@ -125,8 +118,9 @@ egismoc_task_ssm_done (FpiSsm   *ssm,
    /* task_ssm is going to be freed by completion of SSM */
    g_assert (!self->task_ssm || self->task_ssm == ssm);
    self->task_ssm = NULL;
@@ -445,73 +646,68 @@ index 736730da..14eff12e 100644
  
    if (error)
      fpi_device_action_error (device, error);
-@@ -147,6 +131,91 @@ egismoc_task_ssm_next_state_cb (FpDevice *device,
+@@ -147,6 +141,86 @@ egismoc_task_ssm_next_state_cb (FpDevice *device,
      fpi_ssm_next_state (self->task_ssm);
  }
  
-+static EgisOwner
-+egismoc_get_owner (FpPrint *print)
++static void
++egismoc_get_mark (FpPrint  *print,
++                  EgisMark *mark)
 +{
 +  const gchar *description = fp_print_get_description (print);
 +
-+  if (description && g_str_has_prefix (description, EGISMOC_OWNER_HOST))
-+    return EGIS_OWNER_HOST;
-+  if (description && g_str_has_prefix (description, EGISMOC_OWNER_SHARED))
-+    return EGIS_OWNER_SHARED;
-+  return EGIS_OWNER_UNKNOWN;
++  egis_parse_mark (description ? description : "", description ? strlen (description) : 0, mark);
 +}
 +
 +static void
 +egismoc_mark_print (FpiDeviceEgisMoc *self,
 +                    FpPrint          *print,
-+                    const gchar      *owner)
++                    EgisOwner         owner,
++                    GBytes           *alias)
 +{
-+  g_autofree gchar *description = g_strconcat (owner, self->sensor_id, NULL);
++  EgisMark mark = { .owner = owner, .has_alias = alias != NULL };
++  gchar description[EGIS_MARK_MAX];
 +
++  memcpy (mark.sensor, self->sensor_id, EGIS_HASH_SIZE);
++  if (alias)
++    memcpy (mark.alias, g_bytes_get_data (alias, NULL), EGIS_ID_SIZE);
++  egis_build_mark (description, &mark);
 +  fp_print_set_description (print, description);
 +}
 +
-+/*
-+ * SDCP proves that some genuine sensor has matched @id. The ID is no secret though,
-+ * so somebody could try to store it in a genuine sensor of their own, together with
-+ * their own finger. Hence only accept the very sensor that enrolled the print.
-+ */
-+static gboolean
-+egismoc_is_foreign_sensor (FpiDeviceEgisMoc *self,
-+                           FpPrint          *print,
-+                           GBytes           *id)
-+{
-+  g_autoptr(GBytes) print_id = NULL;
-+  const gchar *description = fp_print_get_description (print);
-+
-+  fpi_sdcp_device_get_print_id (print, &print_id);
-+  if (!print_id || !g_bytes_equal (print_id, id))
-+    return FALSE;
-+
-+  return egismoc_get_owner (print) == EGIS_OWNER_UNKNOWN ||
-+         g_strcmp0 (strrchr (description, ':') + 1, self->sensor_id) != 0;
-+}
-+
-+static gboolean
-+egismoc_id_is_from_foreign_sensor (FpDevice *device,
-+                                   GBytes   *id)
++/* Returns the ID of the print that the template @matched stands for, if any */
++static GBytes *
++egismoc_find_print (FpDevice *device,
++                    GBytes   *matched)
 +{
 +  FpiDeviceEgisMoc *self = FPI_DEVICE_EGISMOC (device);
 +  FpPrint *print = NULL;
 +  GPtrArray *gallery = NULL;
++  gboolean verify = fpi_device_get_current_action (device) == FPI_DEVICE_ACTION_VERIFY;
 +
-+  if (fpi_device_get_current_action (device) == FPI_DEVICE_ACTION_VERIFY)
++  if (verify)
++    fpi_device_get_verify_data (device, &print);
++  else
++    fpi_device_get_identify_data (device, &gallery);
++
++  for (guint i = 0; i < (verify ? 1 : gallery->len); i++)
 +    {
-+      fpi_device_get_verify_data (device, &print);
-+      return egismoc_is_foreign_sensor (self, print, id);
++      g_autoptr(GBytes) id = NULL;
++      EgisMark mark;
++
++      if (!verify)
++        print = g_ptr_array_index (gallery, i);
++      fpi_sdcp_device_get_print_id (print, &id);
++      if (!id || g_bytes_get_size (id) != EGIS_ID_SIZE)
++        continue;
++
++      egismoc_get_mark (print, &mark);
++      if (egis_accepts (&mark, g_bytes_get_data (id, NULL), self->sensor_id,
++                        g_bytes_get_data (matched, NULL)))
++        return g_steal_pointer (&id);
 +    }
 +
-+  fpi_device_get_identify_data (device, &gallery);
-+  for (guint i = 0; i < gallery->len; i++)
-+    if (egismoc_is_foreign_sensor (self, g_ptr_array_index (gallery, i), id))
-+      return TRUE;
-+
-+  return FALSE;
++  return NULL;
 +}
 +
 +static gboolean
@@ -537,7 +733,7 @@ index 736730da..14eff12e 100644
  static void
  egismoc_cmd_receive_cb (FpiUsbTransfer *transfer,
                          FpDevice       *device,
-@@ -165,10 +234,22 @@ egismoc_cmd_receive_cb (FpiUsbTransfer *transfer,
+@@ -165,10 +239,22 @@ egismoc_cmd_receive_cb (FpiUsbTransfer *transfer,
        fpi_ssm_mark_failed (transfer->ssm, error);
        return;
      }
@@ -562,7 +758,7 @@ index 736730da..14eff12e 100644
        return;
      }
  
-@@ -202,7 +283,7 @@ egismoc_cmd_run_state (FpiSsm   *ssm,
+@@ -202,7 +288,7 @@ egismoc_cmd_run_state (FpiSsm   *ssm,
            self->cmd_transfer->ssm = ssm;
            fpi_usb_transfer_submit (g_steal_pointer (&self->cmd_transfer),
                                     EGISMOC_USB_SEND_TIMEOUT,
@@ -571,7 +767,7 @@ index 736730da..14eff12e 100644
                                     fpi_ssm_usb_transfer_cb,
                                     NULL);
            break;
-@@ -218,7 +299,7 @@ egismoc_cmd_run_state (FpiSsm   *ssm,
+@@ -218,7 +304,7 @@ egismoc_cmd_run_state (FpiSsm   *ssm,
                                    EGISMOC_USB_IN_RECV_LENGTH);
        fpi_usb_transfer_submit (g_steal_pointer (&transfer),
                                 EGISMOC_USB_RECV_TIMEOUT,
@@ -580,7 +776,7 @@ index 736730da..14eff12e 100644
                                 egismoc_cmd_receive_cb,
                                 fpi_ssm_get_data (ssm));
        break;
-@@ -244,25 +325,6 @@ egismoc_cmd_ssm_done (FpiSsm   *ssm,
+@@ -244,25 +330,6 @@ egismoc_cmd_ssm_done (FpiSsm   *ssm,
      data->callback (device, NULL, 0, g_steal_pointer (&local_error));
  }
  
@@ -606,7 +802,7 @@ index 736730da..14eff12e 100644
  
  static void
  egismoc_exec_cmd (FpDevice         *device,
-@@ -271,47 +333,18 @@ egismoc_exec_cmd (FpDevice         *device,
+@@ -271,47 +338,18 @@ egismoc_exec_cmd (FpDevice         *device,
                    GDestroyNotify    cmd_destroy,
                    SynCmdMsgCallback callback)
  {
@@ -659,7 +855,7 @@ index 736730da..14eff12e 100644
  
    /* destroy cmd if requested */
    if (cmd_destroy)
-@@ -326,22 +359,14 @@ egismoc_exec_cmd (FpDevice         *device,
+@@ -326,22 +364,14 @@ egismoc_exec_cmd (FpDevice         *device,
    data->callback = callback;
    fpi_ssm_set_data (self->cmd_ssm, g_steal_pointer (&data), g_free);
  
@@ -684,7 +880,7 @@ index 736730da..14eff12e 100644
                                     g_free);
  
    g_assert (self->cmd_transfer == NULL);
-@@ -361,10 +386,10 @@ egismoc_wait_finger_ssm_done (FpiSsm   *ssm,
+@@ -361,10 +391,10 @@ egismoc_wait_finger_ssm_done (FpiSsm   *ssm,
    g_assert (!self->wait_finger_ssm || self->wait_finger_ssm == ssm);
  
    self->wait_finger_ssm = NULL;
@@ -698,7 +894,7 @@ index 736730da..14eff12e 100644
  }
  
  static void
-@@ -383,12 +408,7 @@ egismoc_finger_on_sensor_cb (FpiUsbTransfer *transfer,
+@@ -383,12 +413,7 @@ egismoc_finger_on_sensor_cb (FpiUsbTransfer *transfer,
        return;
      }
  
@@ -712,7 +908,7 @@ index 736730da..14eff12e 100644
      {
        fpi_device_report_finger_status (device, FP_FINGER_STATUS_PRESENT);
        fpi_ssm_next_state (transfer->ssm);
-@@ -410,28 +430,19 @@ egismoc_wait_finger_run_state (FpiSsm   *ssm,
+@@ -410,28 +435,19 @@ egismoc_wait_finger_run_state (FpiSsm   *ssm,
    switch (fpi_ssm_get_cur_state (ssm))
      {
      case WAIT_FINGER_NOT_ON_SENSOR:
@@ -754,7 +950,7 @@ index 736730da..14eff12e 100644
        break;
  
      case WAIT_FINGER_ON_SENSOR:
-@@ -447,8 +458,6 @@ egismoc_wait_finger_on_sensor (FpDevice *device)
+@@ -447,8 +463,6 @@ egismoc_wait_finger_on_sensor (FpDevice *device)
    fp_dbg ("Wait for finger on sensor");
    FpiDeviceEgisMoc *self = FPI_DEVICE_EGISMOC (device);
  
@@ -763,7 +959,7 @@ index 736730da..14eff12e 100644
    fpi_device_report_finger_status (device, FP_FINGER_STATUS_NEEDED);
  
    g_assert (self->wait_finger_ssm == NULL);
-@@ -464,10 +473,7 @@ egismoc_list_fill_enrolled_ids_cb (FpDevice *device,
+@@ -464,10 +478,7 @@ egismoc_list_fill_enrolled_ids_cb (FpDevice *device,
  {
    fp_dbg ("List callback");
    FpiDeviceEgisMoc *self = FPI_DEVICE_EGISMOC (device);
@@ -775,7 +971,7 @@ index 736730da..14eff12e 100644
  
    if (error)
      {
-@@ -475,36 +481,19 @@ egismoc_list_fill_enrolled_ids_cb (FpDevice *device,
+@@ -475,36 +486,19 @@ egismoc_list_fill_enrolled_ids_cb (FpDevice *device,
        return;
      }
  
@@ -822,7 +1018,7 @@ index 736730da..14eff12e 100644
  
    if (self->task_ssm)
      fpi_ssm_next_state (self->task_ssm);
-@@ -528,12 +517,8 @@ egismoc_list_run_state (FpiSsm   *ssm,
+@@ -528,12 +522,8 @@ egismoc_list_run_state (FpiSsm   *ssm,
  
      case LIST_RETURN_ENROLLED_PRINTS:
        ids = g_ptr_array_new_with_free_func ((GDestroyNotify) g_bytes_unref);
@@ -837,7 +1033,7 @@ index 736730da..14eff12e 100644
        fpi_sdcp_device_list_complete (sdcp_device, g_steal_pointer (&ids), NULL);
        fpi_ssm_next_state (ssm);
        break;
-@@ -553,121 +538,6 @@ egismoc_list (FpSdcpDevice *sdcp_device)
+@@ -553,121 +543,6 @@ egismoc_list (FpSdcpDevice *sdcp_device)
    fpi_ssm_start (self->task_ssm, egismoc_task_ssm_done);
  }
  
@@ -959,7 +1155,7 @@ index 736730da..14eff12e 100644
  
  static void
  egismoc_delete_cb (FpDevice *device,
-@@ -685,10 +555,7 @@ egismoc_delete_cb (FpDevice *device,
+@@ -685,10 +560,7 @@ egismoc_delete_cb (FpDevice *device,
      }
  
    /* Check that the read payload indicates "success" with the delete */
@@ -971,7 +1167,7 @@ index 736730da..14eff12e 100644
      {
        if (fpi_device_get_current_action (device) == FPI_DEVICE_ACTION_CLEAR_STORAGE)
          {
-@@ -720,40 +587,49 @@ egismoc_delete_run_state (FpiSsm   *ssm,
+@@ -720,40 +592,49 @@ egismoc_delete_run_state (FpiSsm   *ssm,
                            FpDevice *device)
  {
    FpiDeviceEgisMoc *self = FPI_DEVICE_EGISMOC (device);
@@ -1037,7 +1233,7 @@ index 736730da..14eff12e 100644
                          g_free, egismoc_delete_cb);
        break;
      }
-@@ -765,6 +641,18 @@ egismoc_clear_storage (FpDevice *device)
+@@ -765,6 +646,18 @@ egismoc_clear_storage (FpDevice *device)
    fp_dbg ("Clear storage");
    FpiDeviceEgisMoc *self = FPI_DEVICE_EGISMOC (device);
  
@@ -1056,11 +1252,17 @@ index 736730da..14eff12e 100644
    g_assert (self->task_ssm == NULL);
    self->task_ssm = fpi_ssm_new (device,
                                  egismoc_delete_run_state,
-@@ -781,6 +669,24 @@ egismoc_delete (FpDevice *device)
+@@ -778,9 +671,30 @@ egismoc_delete (FpDevice *device)
+   fp_dbg ("Delete");
+   FpiDeviceEgisMoc *self = FPI_DEVICE_EGISMOC (device);
+   FpPrint *delete_print = NULL;
++  EgisMark mark;
  
    fpi_device_get_delete_data (device, &delete_print);
  
-+  switch (egis_delete_policy (egismoc_get_owner (delete_print)))
++  egismoc_get_mark (delete_print, &mark);
++
++  switch (egis_delete_policy (mark.owner))
 +    {
 +    case EGIS_DELETE_ERASE:
 +      break;
@@ -1081,11 +1283,20 @@ index 736730da..14eff12e 100644
    g_assert (self->task_ssm == NULL);
    self->task_ssm = fpi_ssm_new (device,
                                  egismoc_delete_run_state,
-@@ -799,14 +705,18 @@ egismoc_enroll_commit_complete_cb (FpDevice *device,
+@@ -790,6 +704,8 @@ egismoc_delete (FpDevice *device)
+   fpi_ssm_start (self->task_ssm, egismoc_task_ssm_done);
+ }
+ 
++static void egismoc_enroll_adopt (FpDevice *device);
++
+ static void
+ egismoc_enroll_commit_complete_cb (FpDevice *device,
+                                    guchar   *buffer_in,
+@@ -799,14 +715,17 @@ egismoc_enroll_commit_complete_cb (FpDevice *device,
    fp_dbg ("Enroll commit complete callback");
    FpiDeviceEgisMoc *self = FPI_DEVICE_EGISMOC (device);
    FpSdcpDevice *sdcp_device = FP_SDCP_DEVICE (device);
-+  FpPrint *print = NULL;
++  EnrollPrint *enroll_print = fpi_ssm_get_data (self->task_ssm);
  
 +  /* The print is stored by now, whatever became of the reset. The next action
 +   * connects and resets anyway. */
@@ -1098,16 +1309,16 @@ index 736730da..14eff12e 100644
 +      g_error_free (error);
      }
  
-+  fpi_device_get_enroll_data (device, &print);
-+  egismoc_mark_print (self, print, EGISMOC_OWNER_HOST);
++  egismoc_mark_print (self, enroll_print->print, EGIS_OWNER_HOST, enroll_print->known_id);
    fpi_sdcp_device_enroll_commit_complete (sdcp_device, NULL);
    fpi_ssm_next_state (self->task_ssm);
  }
-@@ -819,26 +729,20 @@ egismoc_enroll_commit_cb (FpDevice *device,
+@@ -819,26 +738,27 @@ egismoc_enroll_commit_cb (FpDevice *device,
  {
    fp_dbg ("Enroll commit callback");
    FpiDeviceEgisMoc *self = FPI_DEVICE_EGISMOC (device);
 -  FpSdcpDevice *sdcp_device = FP_SDCP_DEVICE (device);
++  EnrollPrint *enroll_print = fpi_ssm_get_data (self->task_ssm);
  
    g_clear_pointer (&self->enrollment_nonce, g_bytes_unref);
  
@@ -1126,6 +1337,12 @@ index 736730da..14eff12e 100644
      {
 -      g_propagate_error (&error, fpi_device_error_new_msg (FP_DEVICE_ERROR_UNTRUSTED,
 -                                                           "Enrollment was rejected by the device"));
++      g_message ("Sensor did not store the print: %04x", egis_status (buffer_in, length_in));
++      if (enroll_print->known_id)
++        {
++          egismoc_enroll_adopt (device);
++          return;
++        }
 +      error = fpi_device_error_new_msg (FP_DEVICE_ERROR_UNTRUSTED,
 +                                        "Enrollment was rejected by the device");
        fpi_ssm_mark_failed (self->task_ssm, error);
@@ -1133,7 +1350,7 @@ index 736730da..14eff12e 100644
        return;
      }
  
-@@ -851,32 +755,18 @@ egismoc_enroll_commit (FpSdcpDevice *sdcp_device,
+@@ -851,74 +771,48 @@ egismoc_enroll_commit (FpSdcpDevice *sdcp_device,
                         GBytes       *id)
  {
    fp_dbg ("Enroll commit");
@@ -1143,27 +1360,27 @@ index 736730da..14eff12e 100644
 -  const guint8 *new_id;
 -  gsize new_id_len = 0;
 -  gsize payload_len = 0;
-+  guchar *payload = NULL;
- 
+-
 -  fpi_byte_writer_init (&writer);
 -  if (!fpi_byte_writer_put_data (&writer, cmd_new_print_prefix,
 -                                 cmd_new_print_prefix_len))
 -    goto out_fail;
-+  g_assert (g_bytes_get_size (id) == EGIS_ID_SIZE);
- 
+-
 -  new_id = g_bytes_get_data (id, &new_id_len);
-+  payload = g_malloc0 (cmd_new_print_prefix_len + EGIS_ID_SIZE);
-+  memcpy (payload, cmd_new_print_prefix, cmd_new_print_prefix_len);
-+  memcpy (payload + cmd_new_print_prefix_len, g_bytes_get_data (id, NULL), EGIS_ID_SIZE);
++  guchar *payload = NULL;
  
 -  if (!fpi_byte_writer_put_data (&writer, new_id, new_id_len))
 -    goto out_fail;
--
++  g_assert (g_bytes_get_size (id) == EGIS_ID_SIZE);
+ 
 -  payload_len = fpi_byte_writer_get_size (&writer);
 -  egismoc_exec_cmd (FP_DEVICE (self), fpi_byte_writer_reset_and_get_data (&writer),
 -                    payload_len, g_free, egismoc_enroll_commit_cb);
 -  return;
--
++  payload = g_malloc0 (cmd_new_print_prefix_len + EGIS_ID_SIZE);
++  memcpy (payload, cmd_new_print_prefix, cmd_new_print_prefix_len);
++  memcpy (payload + cmd_new_print_prefix_len, g_bytes_get_data (id, NULL), EGIS_ID_SIZE);
+ 
 -out_fail:
 -  g_propagate_error (&error, fpi_device_error_new (FP_DEVICE_ERROR_PROTO));
 -  fpi_ssm_mark_failed (self->task_ssm, error);
@@ -1174,50 +1391,155 @@ index 736730da..14eff12e 100644
 +                    g_free, egismoc_enroll_commit_cb);
  }
  
++/*
++ * Complete the enrollment with the template that another operating system has made
++ * of this finger. The device does not get a template of our own then.
++ */
  static void
-@@ -938,10 +828,7 @@ egismoc_read_capture_cb (FpDevice *device,
+-egismoc_enroll_status_report (FpDevice    *device,
+-                              EnrollPrint *enroll_print,
+-                              EnrollStatus status,
+-                              GError      *error)
++egismoc_enroll_adopt (FpDevice *device)
+ {
+   FpiDeviceEgisMoc *self = FPI_DEVICE_EGISMOC (device);
++  EnrollPrint *enroll_print = fpi_ssm_get_data (self->task_ssm);
+ 
+-  switch (status)
+-    {
+-    case ENROLL_STATUS_DEVICE_FULL:
+-    case ENROLL_STATUS_DUPLICATE:
+-      fpi_ssm_mark_failed (self->task_ssm, error);
+-      break;
+-
+-    case ENROLL_STATUS_RETRY:
+-      fpi_device_enroll_progress (device, enroll_print->stage, NULL, error);
+-      break;
+-
+-    case ENROLL_STATUS_PARTIAL_OK:
+-      enroll_print->stage++;
+-      fp_info ("Partial capture successful. Please touch the sensor again (%d/%d)",
+-               enroll_print->stage,
+-               self->max_enroll_stages);
+-      fpi_device_enroll_progress (device, enroll_print->stage, enroll_print->print, NULL);
+-      break;
+-
+-    case ENROLL_STATUS_COMPLETE:
+-      fp_info ("Enrollment was successful!");
+-      fpi_device_enroll_complete (device, g_object_ref (enroll_print->print), NULL);
+-      break;
++  fp_info ("Sharing the print of another operating system");
++  egismoc_mark_print (self, enroll_print->print, EGIS_OWNER_SHARED, NULL);
++  fpi_sdcp_device_enroll_adopt (FP_SDCP_DEVICE (device), enroll_print->known_id);
++  fpi_ssm_mark_completed (self->task_ssm);
++}
+ 
+-    default:
+-      if (error)
+-        fpi_ssm_mark_failed (self->task_ssm, error);
+-      else
+-        fpi_ssm_mark_failed (self->task_ssm,
+-                             fpi_device_error_new_msg (FP_DEVICE_ERROR_GENERAL,
+-                                                       "Unknown error"));
+-    }
++static GError *
++egismoc_retry_error (guint32 status)
++{
++  if (status == EGIS_STATUS_OFF_CENTER)
++    return fpi_device_retry_new (FP_DEVICE_RETRY_CENTER_FINGER);
++  if (egis_status_is_retry (status))
++    return fpi_device_retry_new_msg (FP_DEVICE_RETRY_REMOVE_FINGER,
++                                     "Your device is having trouble recognizing you. "
++                                     "Make sure your sensor is clean.");
++  return fpi_device_retry_new_msg (FP_DEVICE_RETRY_REMOVE_FINGER,
++                                   "Unknown failure trying to read your finger. "
++                                   "Please try again.");
+ }
+ 
+ static void
+@@ -930,6 +824,9 @@ egismoc_read_capture_cb (FpDevice *device,
+   fp_dbg ("Read capture callback");
+   FpiDeviceEgisMoc *self = FPI_DEVICE_EGISMOC (device);
+   EnrollPrint *enroll_print = fpi_ssm_get_data (self->task_ssm);
++  EgisProgress *progress = &enroll_print->progress;
++  EgisCapture result;
++  guint32 status;
+ 
+   if (error)
+     {
+@@ -937,44 +834,29 @@ egismoc_read_capture_cb (FpDevice *device,
+       return;
      }
  
-   /* Check that the read payload indicates "success" */
+-  /* Check that the read payload indicates "success" */
 -  if (egismoc_validate_response_suffix (buffer_in,
 -                                        length_in,
 -                                        rsp_read_success_suffix,
 -                                        rsp_read_success_suffix_len))
-+  if (egis_status (buffer_in, length_in) == EGIS_STATUS_OK)
++  status = egis_status (buffer_in, length_in);
++  result = egis_capture_next (progress, buffer_in, length_in);
++
++  if (result == EGIS_CAPTURE_AGAIN)
      {
-       egismoc_enroll_status_report (device, enroll_print,
-                                     ENROLL_STATUS_PARTIAL_OK, NULL);
-@@ -951,17 +838,12 @@ egismoc_read_capture_cb (FpDevice *device,
-       /* If not success then the sensor can either report "off center" or "sensor is dirty" */
- 
-       /* "Off center" */
+-      egismoc_enroll_status_report (device, enroll_print,
+-                                    ENROLL_STATUS_PARTIAL_OK, NULL);
++      if (enroll_print->known_id && status != EGIS_STATUS_OK && !egis_status_is_retry (status))
++        {
++          g_message ("Sensor refused to learn a finger that it knows: %04x", status);
++          egismoc_enroll_adopt (device);
++          return;
++        }
++      fpi_device_enroll_progress (device, progress->done, NULL, egismoc_retry_error (status));
+     }
+   else
+     {
+-      /* If not success then the sensor can either report "off center" or "sensor is dirty" */
+-
+-      /* "Off center" */
 -      if (egismoc_validate_response_suffix (buffer_in,
 -                                            length_in,
 -                                            rsp_read_offcenter_suffix,
 -                                            rsp_read_offcenter_suffix_len))
-+      if (egis_status (buffer_in, length_in) == EGIS_STATUS_OFF_CENTER)
-         error = fpi_device_retry_new (FP_DEVICE_RETRY_CENTER_FINGER);
- 
-       /* "Sensor is dirty" */
+-        error = fpi_device_retry_new (FP_DEVICE_RETRY_CENTER_FINGER);
+-
+-      /* "Sensor is dirty" */
 -      else if (egismoc_validate_response_prefix (buffer_in,
 -                                                 length_in,
 -                                                 rsp_read_dirty_prefix,
 -                                                 rsp_read_dirty_prefix_len))
-+      else if (length_in == EGIS_HEADER + EGIS_STATUS_SIZE &&
-+               egis_status_is_retry (egis_status (buffer_in, length_in)))
-         error = fpi_device_retry_new_msg (FP_DEVICE_RETRY_REMOVE_FINGER,
-                                           "Your device is having trouble recognizing you. "
-                                           "Make sure your sensor is clean.");
-@@ -988,7 +870,7 @@ egismoc_enroll_starting_cb (FpDevice *device,
+-        error = fpi_device_retry_new_msg (FP_DEVICE_RETRY_REMOVE_FINGER,
+-                                          "Your device is having trouble recognizing you. "
+-                                          "Make sure your sensor is clean.");
+-
+-      else
+-        error = fpi_device_retry_new_msg (FP_DEVICE_RETRY_REMOVE_FINGER,
+-                                          "Unknown failure trying to read your finger. "
+-                                          "Please try again.");
+-
+-      egismoc_enroll_status_report (device, enroll_print, ENROLL_STATUS_RETRY, error);
++      /* The sensor knows better than our table how many touches it wants */
++      if ((gint) progress->total != fp_device_get_nr_enroll_stages (device))
++        fpi_device_set_nr_enroll_stages (device, progress->total);
++      fp_info ("Partial capture successful (%u/%u)", progress->done, progress->total);
++      fpi_device_enroll_progress (device, progress->done, enroll_print->print, NULL);
+     }
+ 
+-  if (enroll_print->stage == self->max_enroll_stages)
++  if (result == EGIS_CAPTURE_COMPLETE)
+     fpi_ssm_next_state (self->task_ssm);
+   else
+     fpi_ssm_jump_to_state (self->task_ssm, ENROLL_CAPTURE_SENSOR_RESET);
+@@ -988,7 +870,8 @@ egismoc_enroll_starting_cb (FpDevice *device,
  {
    fp_dbg ("Enroll starting callback");
    FpiDeviceEgisMoc *self = FPI_DEVICE_EGISMOC (device);
 -  g_autofree gchar *enrollment_nonce_hex = NULL;
++  EnrollPrint *enroll_print = fpi_ssm_get_data (self->task_ssm);
 +  gsize nonce = 0;
  
    if (error)
      {
-@@ -996,10 +878,7 @@ egismoc_enroll_starting_cb (FpDevice *device,
+@@ -996,11 +879,15 @@ egismoc_enroll_starting_cb (FpDevice *device,
        return;
      }
  
@@ -1227,9 +1549,17 @@ index 736730da..14eff12e 100644
 -                                         rsp_enroll_starting_suffix_len))
 +  if (!egis_parse_nonce (buffer_in, length_in, &nonce))
      {
++      if (enroll_print->known_id)
++        {
++          g_message ("Sensor refused to learn a finger that it knows: %04x",
++                     egis_status (buffer_in, length_in));
++          egismoc_enroll_adopt (device);
++          return;
++        }
        fpi_ssm_mark_failed (self->task_ssm,
                             fpi_device_error_new_msg (FP_DEVICE_ERROR_PROTO,
-@@ -1009,9 +888,7 @@ egismoc_enroll_starting_cb (FpDevice *device,
+                                                      "Invalid response when starting enrollment"));
+@@ -1009,9 +896,7 @@ egismoc_enroll_starting_cb (FpDevice *device,
  
    /* clear and fetch SDCP device enrollment nonce from response */
    g_clear_pointer (&self->enrollment_nonce, g_bytes_unref);
@@ -1240,20 +1570,19 @@ index 736730da..14eff12e 100644
  
    fpi_ssm_next_state (self->task_ssm);
  }
-@@ -1024,6 +901,12 @@ egismoc_enroll_check_cb (FpDevice *device,
+@@ -1024,6 +909,11 @@ egismoc_enroll_check_cb (FpDevice *device,
  {
    fp_dbg ("Enroll check callback");
    FpiDeviceEgisMoc *self = FPI_DEVICE_EGISMOC (device);
++  EnrollPrint *enroll_print = fpi_ssm_get_data (self->task_ssm);
 +  g_autoptr(GBytes) nonce = NULL;
-+  g_autoptr(GBytes) id = NULL;
 +  g_autoptr(GBytes) mac = NULL;
-+  FpPrint *print = NULL;
 +  gsize mac_at = 0;
 +  gsize id_at = 0;
  
    if (error)
      {
-@@ -1031,15 +914,40 @@ egismoc_enroll_check_cb (FpDevice *device,
+@@ -1031,135 +921,66 @@ egismoc_enroll_check_cb (FpDevice *device,
        return;
      }
  
@@ -1266,49 +1595,19 @@ index 736730da..14eff12e 100644
 -  else
 -    egismoc_enroll_status_report (device, NULL, ENROLL_STATUS_DUPLICATE,
 -                                  fpi_device_error_new (FP_DEVICE_ERROR_DATA_DUPLICATE));
-+  if (egis_status (buffer_in, length_in) == EGIS_STATUS_NO_MATCH)
-+    {
-+      fpi_ssm_next_state (self->task_ssm);
-+      return;
-+    }
-+
-+  if (!egis_parse_identity (buffer_in, length_in, &mac_at, &id_at))
-+    {
-+      fpi_ssm_mark_failed (self->task_ssm,
-+                           fpi_device_error_new_msg (FP_DEVICE_ERROR_PROTO,
-+                                                     "Unrecognized response from device"));
-+      return;
-+    }
-+
-+  /*
-+   * The sensor already knows this finger. fprintd made sure that none of its
-+   * own prints match before it started to enroll, so this one was enrolled by
-+   * another operating system. The sensor will not store the same finger twice,
-+   * but there is no need to: use the existing template and leave it in place.
-+   */
-+  mac = g_bytes_new (buffer_in + mac_at, EGIS_MAC_SIZE);
-+  id = g_bytes_new (buffer_in + id_at, EGIS_ID_SIZE);
-+  nonce = g_bytes_new (identify_nonce, sizeof (identify_nonce));
-+  if (!fpi_sdcp_device_enroll_existing (FP_SDCP_DEVICE (device), nonce, id, mac, &error))
-+    {
-+      fpi_ssm_mark_failed (self->task_ssm, error);
-+      return;
-+    }
-+
-+  fp_info ("Finger is already enrolled by another operating system, sharing its print");
-+  fpi_device_get_enroll_data (device, &print);
-+  egismoc_mark_print (self, print, EGISMOC_OWNER_SHARED);
-+  fpi_device_enroll_complete (device, g_object_ref (print), NULL);
-+  fpi_ssm_mark_completed (self->task_ssm);
- }
- 
- /*
-@@ -1051,115 +959,14 @@ static guchar *
- egismoc_get_check_cmd (FpDevice *device,
-                        gsize    *length_out)
- {
+-}
+-
+-/*
+- * Builds the full "check" payload which includes identifiers for all
+- * fingerprints which currently should exist on the storage. This payload is
+- * used during both enrollment and verify actions.
+- */
+-static guchar *
+-egismoc_get_check_cmd (FpDevice *device,
+-                       gsize    *length_out)
+-{
 -  fp_dbg ("Get check command");
-   FpiDeviceEgisMoc *self = FPI_DEVICE_EGISMOC (device);
+-  FpiDeviceEgisMoc *self = FPI_DEVICE_EGISMOC (device);
 -  g_auto(FpiByteWriter) writer = {0};
 -  g_autofree guchar *result = NULL;
 -  gboolean written = TRUE;
@@ -1358,7 +1657,8 @@ index 736730da..14eff12e 100644
 -   * note this will not work in case any model ever supports more than 14 prints
 -   * (assumed max is 10) */
 -  if (self->enrolled_ids->len > 6)
--    {
++  if (egis_status (buffer_in, length_in) == EGIS_STATUS_NO_MATCH)
+     {
 -      written &= fpi_byte_writer_put_uint8 (&writer, 0x01);
 -      written &= fpi_byte_writer_put_uint8 (&writer,
 -                                            ((self->enrolled_ids->len - 7) * 0x20)
@@ -1371,8 +1671,10 @@ index 736730da..14eff12e 100644
 -      written &= fpi_byte_writer_put_uint8 (&writer,
 -                                            ((self->enrolled_ids->len + 1) * 0x20) +
 -                                            0x09);
--    }
--
++      fpi_ssm_next_state (self->task_ssm);
++      return;
+     }
+ 
 -  /* command prefix */
 -  if (fpi_device_get_driver_data (device) & EGISMOC_DRIVER_CHECK_PREFIX_TYPE2)
 -    written &= fpi_byte_writer_put_data (&writer, cmd_check_prefix_type2,
@@ -1383,37 +1685,75 @@ index 736730da..14eff12e 100644
 -
 -  /* 2-bytes size logic for counter again */
 -  if (self->enrolled_ids->len > 6)
--    {
++  if (egis_status_is_retry (egis_status (buffer_in, length_in)))
+     {
 -      written &= fpi_byte_writer_put_uint8 (&writer, 0x01);
 -      written &= fpi_byte_writer_put_uint8 (&writer,
 -                                            (self->enrolled_ids->len - 7) * 0x20);
--    }
++      fpi_device_enroll_progress (device, 0, NULL,
++                                  egismoc_retry_error (egis_status (buffer_in, length_in)));
++      fpi_ssm_jump_to_state (self->task_ssm, ENROLL_SENSOR_RESET);
++      return;
+     }
 -  else
--    {
++
++  if (!egis_parse_identity (buffer_in, length_in, &mac_at, &id_at))
+     {
 -      /* first byte is 0x00, just skip it */
 -      written &= fpi_byte_writer_change_pos (&writer, 1);
 -      written &= fpi_byte_writer_put_uint8 (&writer,
 -                                            (self->enrolled_ids->len + 1) * 0x20);
--    }
--
++      fpi_ssm_mark_failed (self->task_ssm,
++                           fpi_device_error_new_msg (FP_DEVICE_ERROR_PROTO,
++                                                     "Unrecognized response from device"));
++      return;
+     }
+ 
 -  /* skip ahead to leave Identify nonce as 00s (always 00s for egismoc devices) */
 -  written &= fpi_byte_writer_change_pos (&writer, SDCP_NONCE_SIZE);
 -
 -  /* add each of the enrolled IDs */
 -  for (guint i = 0; i < self->enrolled_ids->len && written; i++)
--    {
++  /*
++   * The sensor already knows this finger. fprintd made sure that none of its
++   * own prints match before it started to enroll, so this one was enrolled by
++   * another operating system. Leave that template in place, but do not settle
++   * for it, as it may have seen little of the finger: enroll one of our own, and
++   * accept both from then on, because the sensor only names one of them.
++   */
++  mac = g_bytes_new (buffer_in + mac_at, EGIS_MAC_SIZE);
++  enroll_print->known_id = g_bytes_new (buffer_in + id_at, EGIS_ID_SIZE);
++  nonce = g_bytes_new (identify_nonce, sizeof (identify_nonce));
++  if (!fpi_sdcp_device_enroll_verify_known (FP_SDCP_DEVICE (device), nonce,
++                                            enroll_print->known_id, mac, &error))
+     {
 -      written &= fpi_byte_writer_put_data (&writer,
 -                                           g_ptr_array_index (self->enrolled_ids, i),
 -                                           SDCP_ENROLLMENT_ID_SIZE);
--    }
--
++      fpi_ssm_mark_failed (self->task_ssm, error);
++      return;
+     }
+ 
 -  /* command suffix */
 -  written &= fpi_byte_writer_put_data (&writer, cmd_check_suffix,
 -                                       cmd_check_suffix_len);
 -  g_assert (written);
--
++  fp_info ("Finger is already enrolled by another operating system");
++  fpi_ssm_next_state (self->task_ssm);
++}
+ 
 -  if (length_out)
 -    *length_out = total_length;
++/*
++ * Builds the full "check" payload which includes identifiers for all
++ * fingerprints which currently should exist on the storage. This payload is
++ * used during both enrollment and verify actions.
++ */
++static guchar *
++egismoc_get_check_cmd (FpDevice *device,
++                       gsize    *length_out)
++{
++  FpiDeviceEgisMoc *self = FPI_DEVICE_EGISMOC (device);
 +  const gboolean type2 = !!(fpi_device_get_driver_data (device) &
 +                            EGISMOC_DRIVER_CHECK_PREFIX_TYPE2);
 +  const gsize n_ids = self->enrolled_ids->len / EGIS_ID_SIZE;
@@ -1425,16 +1765,28 @@ index 736730da..14eff12e 100644
  }
  
  static void
-@@ -1181,7 +988,7 @@ egismoc_enroll_run_state (FpiSsm   *ssm,
+@@ -1168,7 +989,6 @@ egismoc_enroll_run_state (FpiSsm   *ssm,
+ {
+   FpiDeviceEgisMoc *self = FPI_DEVICE_EGISMOC (device);
+   FpSdcpDevice *sdcp_device = FP_SDCP_DEVICE (device);
+-  EnrollPrint *enroll_print = fpi_ssm_get_data (ssm);
+   g_autofree guchar *payload = NULL;
+   gsize payload_length = 0;
+ 
+@@ -1181,10 +1001,9 @@ egismoc_enroll_run_state (FpiSsm   *ssm,
        break;
  
      case ENROLL_CHECK_ENROLLED_NUM:
 -      if (self->enrolled_ids->len >= EGISMOC_MAX_ENROLL_NUM)
 +      if (self->enrolled_ids->len >= EGIS_MAX_IDS * EGIS_ID_SIZE)
          {
-           egismoc_enroll_status_report (device, enroll_print, ENROLL_STATUS_DEVICE_FULL,
-                                         fpi_device_error_new (FP_DEVICE_ERROR_DATA_FULL));
-@@ -1253,6 +1060,9 @@ egismoc_enroll_run_state (FpiSsm   *ssm,
+-          egismoc_enroll_status_report (device, enroll_print, ENROLL_STATUS_DEVICE_FULL,
+-                                        fpi_device_error_new (FP_DEVICE_ERROR_DATA_FULL));
++          fpi_ssm_mark_failed (ssm, fpi_device_error_new (FP_DEVICE_ERROR_DATA_FULL));
+           return;
+         }
+       fpi_ssm_next_state (ssm);
+@@ -1253,6 +1072,9 @@ egismoc_enroll_run_state (FpiSsm   *ssm,
      case ENROLL_COMMIT:
        g_assert (self->enrollment_nonce);
        fpi_sdcp_device_enroll_commit (sdcp_device, self->enrollment_nonce, NULL);
@@ -1444,7 +1796,22 @@ index 736730da..14eff12e 100644
        break;
      }
  }
-@@ -1287,19 +1097,26 @@ egismoc_identify_complete_cb (FpDevice *device,
+@@ -1266,11 +1088,12 @@ egismoc_enroll (FpSdcpDevice *sdcp_device)
+   EnrollPrint *enroll_print = g_new0 (EnrollPrint, 1);
+ 
+   fpi_device_get_enroll_data (device, &enroll_print->print);
+-  enroll_print->stage = 0;
++  enroll_print->progress.total = self->max_enroll_stages;
+ 
+   g_assert (self->task_ssm == NULL);
+   self->task_ssm = fpi_ssm_new (device, egismoc_enroll_run_state, ENROLL_STATES);
+-  fpi_ssm_set_data (self->task_ssm, g_steal_pointer (&enroll_print), g_free);
++  fpi_ssm_set_data (self->task_ssm, g_steal_pointer (&enroll_print),
++                    (GDestroyNotify) enroll_print_free);
+   fpi_ssm_start (self->task_ssm, egismoc_task_ssm_done);
+ }
+ 
+@@ -1287,19 +1110,27 @@ egismoc_identify_complete_cb (FpDevice *device,
  
    if (error)
      {
@@ -1467,8 +1834,9 @@ index 736730da..14eff12e 100644
 +    }
 +  else
 +    {
-+      fpi_sdcp_device_identify_complete (sdcp_device, identify_print->id,
-+                                         identify_print->mac, NULL);
++      fpi_sdcp_device_identify_complete_as (sdcp_device, identify_print->id,
++                                            identify_print->mac, identify_print->print_id,
++                                            NULL);
 +    }
  
    fpi_ssm_next_state (self->task_ssm);
@@ -1480,7 +1848,7 @@ index 736730da..14eff12e 100644
  }
  
  static void
-@@ -1312,54 +1129,38 @@ egismoc_identify_check_cb (FpDevice *device,
+@@ -1312,54 +1143,39 @@ egismoc_identify_check_cb (FpDevice *device,
    FpiDeviceEgisMoc *self = FPI_DEVICE_EGISMOC (device);
    FpSdcpDevice *sdcp_device = FP_SDCP_DEVICE (device);
    IdentifyPrint *identify_print = fpi_ssm_get_data (self->task_ssm);
@@ -1505,19 +1873,6 @@ index 736730da..14eff12e 100644
 -                                        rsp_identify_match_suffix,
 -                                        rsp_identify_match_suffix_len))
 +  if (egis_parse_identity (buffer_in, length_in, &mac_at, &id_at))
-+    {
-+      identify_print->mac = g_bytes_new (buffer_in + mac_at, EGIS_MAC_SIZE);
-+      identify_print->id = g_bytes_new (buffer_in + id_at, EGIS_ID_SIZE);
-+      fpi_sdcp_device_set_identify_data (sdcp_device,
-+                                         g_bytes_new (identify_nonce, sizeof (identify_nonce)));
-+      if (egismoc_id_is_from_foreign_sensor (device, identify_print->id))
-+        {
-+          fp_info ("Print was enrolled using another sensor, please enroll again");
-+          g_clear_pointer (&identify_print->id, g_bytes_unref);
-+          g_clear_pointer (&identify_print->mac, g_bytes_unref);
-+        }
-+    }
-+  else if (egis_status_is_retry (egis_status (buffer_in, length_in)))
      {
 -      /*
 -       * egismoc devices always use 00s for the identify nonce, so we should set
@@ -1539,18 +1894,32 @@ index 736730da..14eff12e 100644
 -                                        + EGISMOC_IDENTIFY_RESPONSE_PREFIX_SIZE
 -                                        + SDCP_MAC_SIZE,
 -                                        SDCP_ENROLLMENT_ID_SIZE);
-+      identify_print->retry = TRUE;
++      identify_print->mac = g_bytes_new (buffer_in + mac_at, EGIS_MAC_SIZE);
++      identify_print->id = g_bytes_new (buffer_in + id_at, EGIS_ID_SIZE);
++      fpi_sdcp_device_set_identify_data (sdcp_device,
++                                         g_bytes_new (identify_nonce, sizeof (identify_nonce)));
++      identify_print->print_id = egismoc_find_print (device, identify_print->id);
++      if (!identify_print->print_id)
++        {
++          fp_info ("Finger is not one of the prints asked for, or of another sensor");
++          g_clear_pointer (&identify_print->id, g_bytes_unref);
++          g_clear_pointer (&identify_print->mac, g_bytes_unref);
++        }
      }
 -  /* If device was not successfully read (not a valid "not matched") */
 -  else if (!egismoc_validate_response_suffix (buffer_in,
 -                                              length_in,
 -                                              rsp_identify_notmatch_suffix,
 -                                              rsp_identify_notmatch_suffix_len))
-+  else if (egis_status (buffer_in, length_in) != EGIS_STATUS_NO_MATCH)
++  else if (egis_status_is_retry (egis_status (buffer_in, length_in)))
      {
 -      g_propagate_error (&identify_print->error,
 -                         fpi_device_error_new_msg (FP_DEVICE_ERROR_PROTO,
 -                                                   "Unrecognized response from device"));
++      identify_print->retry = TRUE;
++    }
++  else if (egis_status (buffer_in, length_in) != EGIS_STATUS_NO_MATCH)
++    {
 +      fpi_ssm_mark_failed (self->task_ssm,
 +                           fpi_device_error_new_msg (FP_DEVICE_ERROR_PROTO,
 +                                                     "Unrecognized response from device"));
@@ -1558,7 +1927,7 @@ index 736730da..14eff12e 100644
      }
  
    egismoc_exec_cmd (device, cmd_sensor_reset, cmd_sensor_reset_len,
-@@ -1373,6 +1174,7 @@ egismoc_identify_run_state (FpiSsm   *ssm,
+@@ -1373,6 +1189,7 @@ egismoc_identify_run_state (FpiSsm   *ssm,
    FpiDeviceEgisMoc *self = FPI_DEVICE_EGISMOC (device);
    g_autofree guchar *payload = NULL;
    gsize payload_length = 0;
@@ -1566,7 +1935,7 @@ index 736730da..14eff12e 100644
  
    switch (fpi_ssm_get_cur_state (ssm))
      {
-@@ -1383,9 +1185,13 @@ egismoc_identify_run_state (FpiSsm   *ssm,
+@@ -1383,9 +1200,13 @@ egismoc_identify_run_state (FpiSsm   *ssm,
        break;
  
      case IDENTIFY_CHECK_ENROLLED_NUM:
@@ -1582,7 +1951,7 @@ index 736730da..14eff12e 100644
                                 fpi_device_error_new (FP_DEVICE_ERROR_DATA_NOT_FOUND));
            return;
          }
-@@ -1430,7 +1236,8 @@ egismoc_identify (FpSdcpDevice *sdcp_device)
+@@ -1430,7 +1251,8 @@ egismoc_identify (FpSdcpDevice *sdcp_device)
    self->task_ssm = fpi_ssm_new (FP_DEVICE (sdcp_device),
                                  egismoc_identify_run_state,
                                  IDENTIFY_STATES);
@@ -1592,7 +1961,7 @@ index 736730da..14eff12e 100644
    fpi_ssm_start (self->task_ssm, egismoc_task_ssm_done);
  }
  
-@@ -1446,12 +1253,12 @@ egismoc_connect_cb (FpDevice *device,
+@@ -1446,12 +1268,14 @@ egismoc_connect_cb (FpDevice *device,
                      GError   *error)
  {
    fp_dbg ("SDCP ConnectResponse callback");
@@ -1600,6 +1969,8 @@ index 736730da..14eff12e 100644
    FpSdcpDevice *sdcp_device = FP_SDCP_DEVICE (device);
    g_autoptr(GBytes) device_random = NULL;
 -  gsize model_certificate_len = 0;
++  g_autoptr(GChecksum) checksum = NULL;
++  gsize sensor_id_len = EGIS_HASH_SIZE;
 +  EgisConnect parts;
    g_autoptr(FpiSdcpClaim) claim = NULL;
    g_autoptr(GBytes) mac = NULL;
@@ -1607,7 +1978,7 @@ index 736730da..14eff12e 100644
  
    if (error)
      {
-@@ -1459,78 +1266,28 @@ egismoc_connect_cb (FpDevice *device,
+@@ -1459,78 +1283,29 @@ egismoc_connect_cb (FpDevice *device,
        return;
      }
  
@@ -1696,12 +2067,13 @@ index 736730da..14eff12e 100644
 +  mac = g_bytes_new (buffer_in + parts.mac, EGIS_MAC_SIZE);
 +
 +  /* Only gets used if the claim turns out to be valid */
-+  g_free (self->sensor_id);
-+  self->sensor_id = g_compute_checksum_for_bytes (G_CHECKSUM_SHA256, claim->device_public_key);
++  checksum = g_checksum_new (G_CHECKSUM_SHA256);
++  g_checksum_update (checksum, buffer_in + parts.device_key, EGIS_KEY_SIZE);
++  g_checksum_get_digest (checksum, self->sensor_id, &sensor_id_len);
  
    /* Derive SDCP keys and establish secured connection */
    fpi_sdcp_device_connect_complete (sdcp_device, device_random, claim, mac, error);
-@@ -1541,6 +1298,7 @@ egismoc_connect (FpSdcpDevice *sdcp_device)
+@@ -1541,6 +1316,7 @@ egismoc_connect (FpSdcpDevice *sdcp_device)
  {
    fp_dbg ("Connect");
    FpDevice *device = FP_DEVICE (sdcp_device);
@@ -1709,7 +2081,7 @@ index 736730da..14eff12e 100644
    g_auto(FpiByteWriter) writer = {0};
    gboolean written = TRUE;
    g_autoptr(GError) error = NULL;
-@@ -1553,6 +1311,10 @@ egismoc_connect (FpSdcpDevice *sdcp_device)
+@@ -1553,6 +1329,10 @@ egismoc_connect (FpSdcpDevice *sdcp_device)
    const guchar *host_public_key_ptr;
    gsize host_public_key_len = 0;
  
@@ -1720,7 +2092,7 @@ index 736730da..14eff12e 100644
    fpi_sdcp_device_get_connect_data (sdcp_device, &host_random, &host_public_key);
    if (!host_random || !host_public_key)
      {
-@@ -1603,8 +1365,6 @@ egismoc_dev_init_done (FpiSsm   *ssm,
+@@ -1603,8 +1383,6 @@ egismoc_dev_init_done (FpiSsm   *ssm,
                         FpDevice *device,
                         GError   *error)
  {
@@ -1729,7 +2101,7 @@ index 736730da..14eff12e 100644
    if (error)
      {
        g_usb_device_release_interface (
-@@ -1615,8 +1375,6 @@ egismoc_dev_init_done (FpiSsm   *ssm,
+@@ -1615,8 +1393,6 @@ egismoc_dev_init_done (FpiSsm   *ssm,
  
    egismoc_task_ssm_done (ssm, device, NULL);
    fpi_sdcp_device_open_complete (FP_SDCP_DEVICE (device), NULL);
@@ -1738,7 +2110,7 @@ index 736730da..14eff12e 100644
  }
  
  static void
-@@ -1628,9 +1386,6 @@ egismoc_fw_version_cb (FpDevice *device,
+@@ -1628,9 +1404,6 @@ egismoc_fw_version_cb (FpDevice *device,
    fp_dbg ("Firmware version callback");
    FpiDeviceEgisMoc *self = FPI_DEVICE_EGISMOC (device);
    g_autofree gchar *fw_version = NULL;
@@ -1748,7 +2120,7 @@ index 736730da..14eff12e 100644
  
    if (error)
      {
-@@ -1638,11 +1393,7 @@ egismoc_fw_version_cb (FpDevice *device,
+@@ -1638,11 +1411,7 @@ egismoc_fw_version_cb (FpDevice *device,
        return;
      }
  
@@ -1761,7 +2133,7 @@ index 736730da..14eff12e 100644
      {
        fpi_ssm_mark_failed (self->task_ssm,
                             fpi_device_error_new_msg (FP_DEVICE_ERROR_PROTO,
-@@ -1651,16 +1402,8 @@ egismoc_fw_version_cb (FpDevice *device,
+@@ -1651,16 +1420,8 @@ egismoc_fw_version_cb (FpDevice *device,
        return;
      }
  
@@ -1780,7 +2152,7 @@ index 736730da..14eff12e 100644
  
    fp_info ("Device firmware version is %s", fw_version);
  
-@@ -1741,8 +1484,6 @@ egismoc_open (FpSdcpDevice *sdcp_device)
+@@ -1741,8 +1502,6 @@ egismoc_open (FpSdcpDevice *sdcp_device)
    FpDevice *device = FP_DEVICE (sdcp_device);
    GError *error = NULL;
  
@@ -1789,7 +2161,7 @@ index 736730da..14eff12e 100644
    if (!g_usb_device_reset (fpi_device_get_usb_device (device), &error))
      {
        fpi_sdcp_device_open_complete (sdcp_device, error);
-@@ -1756,18 +1497,16 @@ egismoc_open (FpSdcpDevice *sdcp_device)
+@@ -1756,18 +1515,16 @@ egismoc_open (FpSdcpDevice *sdcp_device)
        return;
      }
  
@@ -1816,7 +2188,7 @@ index 736730da..14eff12e 100644
  static void
  egismoc_cancel (FpDevice *device)
  {
-@@ -1775,23 +1514,6 @@ egismoc_cancel (FpDevice *device)
+@@ -1775,23 +1532,6 @@ egismoc_cancel (FpDevice *device)
    FpiDeviceEgisMoc *self = FPI_DEVICE_EGISMOC (device);
  
    g_cancellable_cancel (self->interrupt_cancellable);
@@ -1840,17 +2212,15 @@ index 736730da..14eff12e 100644
  }
  
  static void
-@@ -1801,8 +1523,8 @@ egismoc_close (FpDevice *device)
+@@ -1801,7 +1541,6 @@ egismoc_close (FpDevice *device)
    FpiDeviceEgisMoc *self = FPI_DEVICE_EGISMOC (device);
    GError *error = NULL;
  
 -  egismoc_cancel (device);
    g_clear_object (&self->interrupt_cancellable);
-+  g_clear_pointer (&self->sensor_id, g_free);
  
    g_usb_device_release_interface (fpi_device_get_usb_device (device),
-                                   0, 0, &error);
-@@ -1907,7 +1629,7 @@ fpi_device_egismoc_class_init (FpiDeviceEgisMocClass *klass)
+@@ -1907,7 +1646,7 @@ fpi_device_egismoc_class_init (FpiDeviceEgisMocClass *klass)
  
    dev_class->probe = egismoc_probe;
    dev_class->cancel = egismoc_cancel;
@@ -1859,17 +2229,17 @@ index 736730da..14eff12e 100644
    dev_class->close = egismoc_close;
    dev_class->delete = egismoc_delete;
    dev_class->clear_storage = egismoc_clear_storage;
-@@ -1917,4 +1639,5 @@ fpi_device_egismoc_class_init (FpiDeviceEgisMocClass *klass)
+@@ -1917,4 +1656,5 @@ fpi_device_egismoc_class_init (FpiDeviceEgisMocClass *klass)
  
    sdcp_dev_class->ignore_device_certificate = FALSE;
    sdcp_dev_class->ignore_device_signatures = FALSE;
 +  sdcp_dev_class->connect_per_action = TRUE;
  }
 diff --git a/libfprint/drivers/egismoc/egismoc.h b/libfprint/drivers/egismoc/egismoc.h
-index 06f74102..f153e6bf 100644
+index 06f74102..72daea62 100644
 --- a/libfprint/drivers/egismoc/egismoc.h
 +++ b/libfprint/drivers/egismoc/egismoc.h
-@@ -42,127 +42,77 @@ G_DECLARE_FINAL_TYPE (FpiDeviceEgisMoc, fpi_device_egismoc, FPI, DEVICE_EGISMOC,
+@@ -42,127 +42,70 @@ G_DECLARE_FINAL_TYPE (FpiDeviceEgisMoc, fpi_device_egismoc, FPI, DEVICE_EGISMOC,
  #define EGISMOC_USB_CONTROL_TIMEOUT 5000
  #define EGISMOC_USB_SEND_TIMEOUT 5000
  #define EGISMOC_USB_RECV_TIMEOUT 5000
@@ -1883,7 +2253,8 @@ index 06f74102..f153e6bf 100644
  #define EGISMOC_MAX_ENROLL_STAGES_DEFAULT 10
 -#define EGISMOC_MAX_ENROLL_NUM 10
 -#define EGISMOC_FINGER_ON_SENSOR_TIMEOUT_USEC (10 * G_USEC_PER_SEC)
--
++/* hard-coded command payloads, egis_seal() adds the header */
+ 
 -#define EGISMOC_CONNECT_RESPONSE_PREFIX_SIZE 15
 -#define EGISMOC_IDENTIFY_RESPONSE_PREFIX_SIZE 14
 -#define EGISMOC_ENROLL_STARTING_RESPONSE_PREFIX_SIZE 14
@@ -1898,25 +2269,18 @@ index 06f74102..f153e6bf 100644
 -static guchar egismoc_read_prefix[] = {'S', 'I', 'G', 'E', 0x00, 0x00, 0x00, 0x01};
 -static gsize egismoc_read_prefix_len = sizeof (egismoc_read_prefix) / sizeof (egismoc_read_prefix[0]);
 -
-+/*
-+ * The description of our prints: one of these, followed by the ID of the sensor. See
-+ * egis_delete_policy() and egismoc_is_foreign_sensor().
-+ */
-+#define EGISMOC_OWNER_HOST "egismoc:owned:"
-+#define EGISMOC_OWNER_SHARED "egismoc:shared:"
- 
+-
 -/* hard-coded command payloads */
-+/* hard-coded command payloads, egis_seal() adds the header */
- 
+-
 -static guchar cmd_fw_version[] = {0x00, 0x00, 0x00, 0x07, 0x50, 0x7f, 0x00, 0x00, 0x00, 0x00, 0x0c};
 +static guchar cmd_fw_version[] = {0x50, 0x7f, 0x00, 0x00, 0x00, 0x00, 0x0c};
  static gsize cmd_fw_version_len = sizeof (cmd_fw_version) / sizeof (cmd_fw_version[0]);
 -static guchar rsp_fw_version_suffix[] = {0x90, 0x00};
 -static gsize rsp_fw_version_suffix_len = sizeof (rsp_fw_version_suffix) / sizeof (rsp_fw_version_suffix[0]);
--
+ 
 -static guchar rsp_sensor_has_finger_suffix[] = {0x90, 0x00, 0x90, 0x00};
 -static gsize rsp_sensor_has_finger_suffix_len = sizeof (rsp_sensor_has_finger_suffix) / sizeof (rsp_sensor_has_finger_suffix[0]);
- 
+-
 -static guchar cmd_list[] = {0x00, 0x00, 0x00, 0x07, 0x50, 0x19, 0x04, 0x00, 0x00, 0x01, 0x40};
 +static guchar cmd_list[] = {0x50, 0x19, 0x04, 0x00, 0x00, 0x01, 0x40};
  static gsize cmd_list_len = sizeof (cmd_list) / sizeof (cmd_list[0]);
@@ -2023,24 +2387,951 @@ index 06f74102..f153e6bf 100644
  /* SSM task states and various status enums */
  
  typedef enum {
-diff --git a/tests/egismoc/custom.pcapng b/tests/egismoc/custom.pcapng
-index c435cb849311a9b8d8cfd032d7325cb703d7a8b1..4ad278918867b66a074a937f8e45ad67a67ede2f 100644
+@@ -223,14 +166,6 @@ typedef enum {
+   ENROLL_STATES,
+ } EnrollStates;
+ 
+-typedef enum {
+-  ENROLL_STATUS_DEVICE_FULL,
+-  ENROLL_STATUS_DUPLICATE,
+-  ENROLL_STATUS_PARTIAL_OK,
+-  ENROLL_STATUS_RETRY,
+-  ENROLL_STATUS_COMPLETE,
+-} EnrollStatus;
+-
+ typedef enum {
+   LIST_GET_ENROLLED_IDS,
+   LIST_RETURN_ENROLLED_PRINTS,
+diff --git a/tests/__pycache__/virtual-device.cpython-312.pyc b/tests/__pycache__/virtual-device.cpython-312.pyc
+new file mode 100644
+index 0000000000000000000000000000000000000000..e498eb86896338100e1d80d07fae4a58564fcb09
 GIT binary patch
-delta 1467
-zcmZqJ&U&MheM5;X{~ZPhIBCPiaKdu!<k$Q+nL+e%fmkrDE(oSKw+sGc+1wyIVX^?S
-z4h#G4gOlIz-(UeVP6)(67#e~Q#^w&eA1s??HkNRs=*qgV2%-zj0O<lVK)OH-ur6jG
-zYqI>tQi#+7d5OszHoAa0lN2N-3v6-$D+u4z3sG=EL1NP82(Vc6=2$Sjdvok$ojp90
-zRkoyn`Q2Lz!Sw$v5c&A6AbH-&C$}bp#r3yA#QV3+h48mS)SsUzIeE`^h<&%GN=}y9
-z;Q}_-Wtza`njIlvwU>8nh3J_CQp+)U%}yH#e-=nR$7G&e5We@WwGi>^l9S&6#btH}
-zfcg2mA$FhNeQ-3Sz#%dkQln`KR0IrU?vuR+EvLW?P&ox=fXXQl15&!p*@ITPEu6Fk
-sQo4Z|AYEVvNEe6!EfY`7KrIvVC!T`n0y99mzzmQs5Cfv?z~uw&06oH=p8x;=
+literal 92750
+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
 
-delta 57
-zcmcc7$=<M?bwi2l<P2S&%@QgTCW9G1`%1VcKiJB%{fGo3lyygoaRxU?a=U~r<AHVn
-Ds`wWG
+literal 0
+HcmV?d00001
+
+diff --git a/tests/__pycache__/virtual-image.cpython-312.pyc b/tests/__pycache__/virtual-image.cpython-312.pyc
+new file mode 100644
+index 0000000000000000000000000000000000000000..ad49cc163020f2e324d48685ace12b36965802b3
+GIT binary patch
+literal 29752
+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
+
+literal 0
+HcmV?d00001
+
+diff --git a/tests/__pycache__/virtual-sdcp.cpython-312.pyc b/tests/__pycache__/virtual-sdcp.cpython-312.pyc
+new file mode 100644
+index 0000000000000000000000000000000000000000..ee2d7ce2df4fc7b78ba0b23339d47ad34f237046
+GIT binary patch
+literal 8771
+zcmeG>TW}lKb$4ID;zjTYfi!7Bf-Dh~L_JK3vaGtcNl27RK`KScGLja7u}caN2vECA
+zQADXJ?a@SFszg*KEvZR5vZo&rN9shM%1k@Wr1n>T2$L@8t<zB_>4*Oqk(2Q#KRxFz
+z76d_1QJu6io#`cU_U?V2d+vGfzqnj>0%hedTQ4UX2>B(xn8jMCtgf(x%o2%6Op=6&
+z&8RV9hPJR_7M^U98{xw|WAq7OL1MxVNs!ru*IaJ>DOrxg3rl3z7X8)-up<_wdaDtQ
+z&>OBwbwdBkbm#_<*s<Z2zHBklUtwhJ1IB2TL=%&672wM!c5fd2pwJYqXURz-*=`WY
+zE(?ja3L`nAE$pEq9Wc@<dmfmr+i0r`TB}N0y>g@EzT675IBi3kF^P`ND@)Z<jfp9}
+zgIc%`N7%vO3?Xr3^9<U4baT5*62~^TN_7wG&GjEPnABm&1T(?-iEP<Ll=iR{))XZU
+zpiQ=#V=@*(%sRz}B<d@y&##Yp7x*k}{f2dhx#c%%<IFg@#=T3%&As;jq4&D=gYumM
+zo-Yy2P=L|-lYQ~`GTt+BRgI^HeUdyXrzANQi_7XU-z(~uXJDM}yc$=uv1l@)O0iMB
+z{=~URPyeY4!T$4+cY03^1p7{%AJA*g1kaxhMb4ic?C%an`p=#n$gu70u~Kpr_@1od
+z)yxu^pp=DKnUk0sq{wMJyt5_mg2de*VT;5Av`z>Ci|)Q)pmV;b``p`6RgM)Hn(l=R
+zhriW-r<+KOMw<~NOazK81cV#KRTIpn1YBu(F;SZ&5#H>R2)q?%O_GFY_N+e>uJyWE
+zGuP@Ne+J6wIy1?XuEUTN!^6r6s<_NK#&gPgnn;{E{{v=%1o)879Mauz9~Vyb4-CH5
+z7eSI_4!xTm^QB~2@@Z*bEIl$BPs+aWxOT}`dXK)LwBplbRfBsESamk7>Q*@gBho3|
+za^jp4PieZfJDt+xYnsl*v}-yi$yas9u&hO(5|7DhfQ62vs?-98DiYV{d)9T}QhG!_
+zFeE4A*AA%h;dt^u`*>Qpd>|QrZ)g-(J%F342MW0CN1kdQozU&7tPPHKC!?yGX)3$n
+z_VvCN+)Dy5MV_?oy~W<PPumyjcICuZepTz8ZNJmLSi3XJ-LgKZ_26T<&NJI}rz>B#
+zJ6E@Rv99$gVQsb9?qyG7w)@t}&z&_Z0yM0Mq`L0*`1JUKd*_1q&cd#D7R7gR?wzZ!
+z581$8$ZC|moKTsCtNIrH;4<c!P=KYBP->tnz$mB+R2=V9!1@r~rO8pHCq14r&e&3Z
+z#tq%5VO87%j_Gt~PcA#%(<hZ}(69j=<VT854{S6`w4x+b;&qdEfa8ji0K8_JLRiWy
+zmHByHjX}S|9J~IkJnMN<uwlhY669WA-K?3XU{Fqw)Me%O!D50aXnO-T1vgfz5#ScO
+z8@N(dv{Py*t%cGlnO?N+Fj`MUld7y+<7y-g+Ece7jHnZ-m~J-)3@BsrJm^|gP7alF
+zgh1Ik(@@R{wD|z+s}2E}B45-s&c1Qyjm0{DmcJz~i_W~*oD-Yp2JT(FdvQtJO<TM<
+z(K}av&wJOKZw%xb1B;D&m&AS0bz7Vk^I}s@Y+4eV@!dV`p5yO{cg4K7HRo+z^tOE_
+z?tKn#eGia8R!_jQyd;qO%F2ctD(cAfL0ha;fe+1<O8Mklym?E4aSQfXGOfy#;0kI7
+z1$`!ZZORU)l@eSuWh~<@r@7gK?u2?6z!WLc?xmdg(vsNnJTg10r+X<0Ljh42Bau{e
+zM2<vsdn7WFmd27;cSa&tz=#%l95K{%BeHfWEh!$vxCwzD0Xkyygf2%_hhoE41TVo)
+zMIY$~c_LK*nzaiTnN^NhYF21<#S7J6v#d~GXoT8RQ4sd6R&hduu^=uJgI}?jx?mNL
+zezU|dXUPx)rdbSAgB<3mAr`11wnze+<1D$xgvIj&jIyJIpp{kBd$9apGoYl3J6BRt
+zi3$uOfuCS{XbjPcCVCo-=XXIqO*R3ajRe?`-dtu8BcZdA{$TgnP$<|v5D*l!%Ssgh
+zof}P$>Vi5pDl3%q^Q^KH+ij5uy`M<LuxnGsJ>czRYD!LO7^XjhW_3G&uRvBsJDQ~1
+zRnt`q+d3a<OXBe_MAx)++Vx%cW*LJyhW<uHJ`3nm{iE!Kw@u9JM7tS@rBf+6rfp#0
+z_R^lWVD2gs5iE!3+`J`rq0p{+z*yYmzMf!9%rNsEF3SOfus6i(%<~;6iPP|Wv{ZDI
+zD!4n7j2SyzXSYxo&vCDSONxAyz?&{B5;w`NbJR2^@u>Gz_B5f6l@K}+LmHU{Wu^{(
+ztA7K4@^I16f`eHcIa!Pbeh73aX=h9YhV7FqK<;mgQ3Mz=R^n+CBuE0_LL<l${EPf<
+zqC-F#gX74W6hgkAw}vv7WP13RZ%>Bbv(LBZ8M7zjMSsxOFBh1`r;f#9;1|l$fPzv#
+z&+7tp$#hQD6a~+r*TEX#-wj2_l3L_aG$kcv1;$yV^hh+G(uJgaRZi;Mh&rrW>2j*7
+z;^q2$K0`=!5my)*OT{w#N+pHzsA8hhemt3uf!%zg-5iaP#_F2@K!|?fta*6;k>~Hf
+z@elsT@;|oyJho7Kddc}G%kJ6*&%saK2bWuR%vk4`JN7jTan<CVyK>H5A6~dW_^A6c
+z=TXY?&l-yUCiO52E~{~D(eTq=fz6CVyAcVny5@m(S6_O#4^Mg`868%2M_=$lurJaR
+ze0%Vuf`YEs;tWL|Nne%CN%K6_9ZC=O+Y6+N#3iL08cZ6!Y50Ow8>z9u;WebWNU0#s
+zMx6<CS+NkC%dqDKn*^R~edElYtaXjG*j`(!CZ48zLm<}>SZI6e<BojyV6J;G-yO|$
+zM;Bt37aNjUd(o;DJc2LKo!Fiew=ej*9)pX}v+VZFT=`CBL2R7PY*ru0B=}ps2;l1|
+zk5Xj;LS7IgiMjmE5&>jG^rixwVdATkaZr7fRaL{Y;*xR-{B5eNEk=i-sSD1wjS?8A
+zZE&v)+G2AU&{xsWf}O8vnDyTA=4;w=HEoME`?8iV+_f`D{^~F0qMy3AF931e+cy&e
+zrIHfj0<izrv1*{zDoD0T5DX0ysCUXriS?|YH4_*zlofMD>M&Q>F;T(Ep2YkY{5?R?
+zhC+34C1;y0!3R}JSy|Vyl~0>Mty)%0Ykr-BIT$&W6%C^xS|&O3Y`{K{MKa&$Nh{2p
+z1V;w-d;&pP0c~1fMf15Oz0e6OE9T1P+;0LcuJhN0$|smC$p~#RLa2yi0e^EB^9k0j
+zh|i1qRF&_;T=8piUvm+SV#Qo>OKQFd_gMhjO5A68{<;6xxQ}~5?qjy(K8r~w^GSVK
+zKJ+CrCDnyrqId<|G&0qNb2LB0rR4EK5QNri2vRw+0@)kmY3~c37>Eq?4xV{icgQIv
+zorDY?hNabJG<zzgYSC0oR?gurJ_LUXKo?|;RCLExS&0u#6k=Jr+Nn@a@M6GfC|(Gs
+zMn;oSP1bFIh@qdAeq6v_n5oDrWDkv13{S&e9C=v9h!6Y*EQVR!MzwYURjTuixf%Z^
+zPh#_+KZn)S?*qN2$gdz^K7QwTzRsVk^MBa$<KB;Y7wh(CA#|?Ji)cB2bmHEbyJzyv
+z9l7R?C9xCiYD42}@15R!eQU11^}hE}$K(3P+G2fA)<&bgmYmo!7k}vaN%MU3l6VBh
+z*Luoq2HI7KtbfGKo%o^S!z&P2FNp!eU}L~-nY(h=cF%p+ec!g|J-j5o3SGNee|+?#
+zqj`T<&foRe^7zV6ZHxZ5bD}S6pXn<sH)mfG{bt>n_qOG{ZTF8n+A;syqPG(;0SBnQ
+z>A!ncPt)whI~NT<;eP9*p2xd>#xFJmsc(=M=~)vGcmHJH{Jtfz>-RdVebM{sXJQAn
+zo{&}916QPgq9#fJfgeF9f)Il92!;UYu0r?~lYwO;^NjK;w9-J{@Sl|ZI26I_*nw*2
+zs~cpEX9e$5kriA|#X6zsX&Wo}ek1M_I_dUwcnn4si)pV`G1>OJ178~KS|Hfvbx#R9
+zhSEj<dPCfcz5(?QdZB_b!waUO3l^6U8r?#SW7<Qi5x9`zfb|s24h8u2NLD$7t(2gc
+zyfA#BsgkI*xiZQ|0DA+cpjiVSbGh@VnN>ZM6A%Akf>(OW8>F~|Y#YMYES>{15t}`(
+zV&vKkLjM1eD<KRqBUi)!`M(^$DzD+4qc|&n48V++3M||MO_{DOSa@SBwK=l<0WOMR
+zl%WSsU=3woIf<YTfVo>iyP!78yz)Z3-NM<E06=mKWlyuM|8vn9Y*M{#=E`(tZtzq5
+zSg{j6QyA*i`a9I?Fkq=%LVVGuC>#}Yx(b31umeBjY*3`X5gP=*K{gzOnN3UsL?YA;
+z$#93;55kuYbm5c>0N{g=1u_Y8bVRp-<$f=%#<dCf%4o+c>K}v5l@fRvk_{88&JM?^
+z_R?L$@peTX#i40s!idMku~b~cIl3))Ehdj@arh|3$jWit2(xWEFJFsm#>O;}XT20v
+zqnf7Zypm39IzJlKF6n$C4Jiw&6jw0mipUSar!Yvx*3&~kRs=t8nb{5_(=QIdw%zbm
+z(MY;dLqmy#wo7*_;2FggIRd9s5h<Q#MXCm19h_*K5s4tB$2234hv5oU#LvXzMl$#f
+z<=fDPx1bIIT;UjoS+x+xvBKJznt$V6@c*Cu&R_C%D|TY9nzF#9@9vmlZ`$9tFF1DO
+z$j<-Z?AgP&k4+z2*w(hh?Ok@b=!++ibF{tR^8{YIrn_z*pFTdv-m~7dQolo7^d5TD
+zvFJED)$_!%eM-t(w&yI{7cD!cxHbM|reWq%-m@p?*|SFAW$jHS$S|EV2i6Ea*Fx-e
+z#y=NXBk)*(k4?NYoB5P$Tww*FVOea-vc?yNxuYKrE{S`8A+`eMLhV%V%`@+xS!n5)
+zyO?k3$hCAl?*6CKKRvzBe}1WD;9vQ{l^Vh~eYFDOC)U81Ii}`w-nL-h^^to2(BECn
+z+4nE;?aRD#s{3Z|`@Pxzn|&Yj{T9C0F*Uzk$?(M408@m9&qdclRqOn#_pdxSlB+tj
+zBpwDYFUw(;WTy7EbJ~ehgobA-n#^z4_PEGDbB#fceC!f}g!{PG-}5^6@#|RsgcE|D
+P+$W+xc#!+#AlCm2s5_dR
+
+literal 0
+HcmV?d00001
+
+diff --git a/tests/egismoc/custom.pcapng b/tests/egismoc/custom.pcapng
+index c435cb849311a9b8d8cfd032d7325cb703d7a8b1..02761b8ad28501045796714a24fd9b16d0f47f75 100644
+GIT binary patch
+delta 10179
+zcmeI1e@vFw6~}#qDpVBgYwJtF0@W6+v|`m(2c6jBs*@^OTIs;xqD@SHOq`l5v572M
+zW;;<SSG{S)6t^bpGL2eLoREmFYjLPxwQ37iv_HgO1*=tCsO)^tIrn+NKej)cC7PJ~
+zJ@=e@pL6c}-1|JwhoY)GN{&ZuTQVfNxtILgpWdfe-GnXXLiDF$Xg`XX!)@|FZYx#{
+z{64&*Xh?~P={{oo#Fcx^#pn~^Eb3zNMGPM(qT=;|H^M98w=e0}W7JEHf0j`!Fp336
+zLGY+BQYK;hQgM|h1kJYXnQW9M22ITSnH(_t{Z$gsm>4Xr$mPDgiaFd?SIjXfHBn|*
+z<$ShRRxaYUt5W<0JK*nc_V1X-{iAkD|C*f}#jcY0hPPr(O_f})X<e*|-<8SpX0DGh
+zukFg=*dx1k$e2>ZMwre2NEiEU#7CH@-C|GMy+!(u$C``OA77o#_QGnpc0={v+bhK@
+za(kt2-%~gOe#+f9<d~jQEO1V-z&QmWr(0RgEvMV2(n>kqSYQ+jjDpZJv92hx@1!^B
+z?0quZ{AKsl9=rbB^$%qR7MOtrW`L0Mk(5cOTN;KIi?ppSlQoX0nEjcNh%BV}3(chU
+z0aLht3471(U&QSwI;fWXTSkncL+YsNxcXPcPY2Yy^|`FO>gRA<a6sBU2Q=oO*lP}M
+zlre{7?zRu<5ImI0x!R&}UeLrhsMP}NwT2wd&Qf;PY_|b(v7wA-SlK8uHf*9}vw@Dy
+z!>J}aF^Z$JDLUKCJUrB_jT;`>>m-@I=f7EKwof0_o0j1Jt+0~YzyAOJ^)FWBpG@&g
+z$;|$}%g>t)tLZNPJO;mi;t!Yb`@d9#JG>A5@BUKqV)=R5J}j_(SYZ1=$o3({+Xt=N
+zKG1IaAhPH7ffsifTDN^z>-K@h_TfI=KG4`cXt90JV*79mZ6CDQK5WzWLF={;>Aj)t
+z!<N5&*y`1N0WlKW2W@Ekq_aKk@D^?hPA=tkd2Os|KbgroZFOu#_UEm?`L8SbtDIT;
+z_%)9OR+I%+6oOY&x)SS_h-iF^-q`9g#b{nfuWWQCA-Kn)io11xp@`JdAWkJU-VWke
+z5+lC;741D9#KFWy=>bh-t`oHfT-ZT%l^iV7frs=W?H>klJcUs*cKJ9DCyf}VVBl~<
+znmrCDnW4B*=WN`BBMrw>x_Gh<Zx%84q?TV)8^jVzZ~E$>$^N{1`I}Y;=vH3BSDMwU
+zSFc(2*Q33F$v7p2nX*%QsZJ;ITePwREm}v$={aHeUCK{OZ0Q+|C_LlxJX0nK6n>#;
+zwSJ+lDPO91?@OI7{ws}H`<1$`I+62rVJK5G^PPZc`8rqD?_pZ9&0j^B{IltDsj{;=
+zy7R22^Gd5;p`}$_8Rt}#pVOF_^V(B*zD(wcxuEI1enDNWPE5I|6V_bRn6Z~MW~~!f
+zFKNtzZ&WmYqcQ1iD$3gQ>QU_)Q`D}m7AG<;Ys|LG`KZ`Lf4h;}t=}%?HtuGUnQ|qa
+z^@=NVxIKGi5x03)CFaOg=}+!RGCAL+cU#L<9dV}eyKIi`drd|yyC%_1+NNE9mHmIe
+zF8+iY;$N=qsT<;-@xAnK{eC0I&-g*EzU*3(Y5hSmOzx1F6&*5HM~B2L?$rJ(N#<&2
+z_Y5yxi8DDrN``;^QAWkxl;~yJHr<pArge#bPZ#^wC3w;<_t?L#O>8^E^EM(y+va&o
+z<>zkxCTNR#d$JKf>aBsvVII$DH-veds11axYq1kY!ZqgUJ5*HPp)qlNR4nTw8Q2Sb
+zG^U`hy7oAc5TP+^BGlCup=qv(?4D-gou1p*ZIm=w{DaP<Z9LO#Y75wwJ3ZMQY5m-|
+zqV}LY(9ex)AuA<Hi(MS0DV=p9ufHZx?L^!F&28lX4elDCF$K}CkZ6q=6{9_CVl@9z
+z17-EhvTL!ncA#9?G?9^bSC8x`T@TozyEOZzyL42-jad6iKu0Yn<A54AFi6u`;Y7zE
+zy?EZ;Dyr|+yhh%m!SCFot}Z7E25U^iV0DcOYVHj|%_8n*teqRHSu7)?mW*yIfBI&?
+zCf=*LFS}Pq?dgiOQE@Vg?nf#_4O<bX=_JQ{zwJ#o<A!*>c83#rLo}`WAsRdJK8<<D
+ziLU!JW})8gwjn`NUzjLKSh^u&*C$C5mTpQagsf2R_V<0ffUQl^<m2wwadeZ$+RgXt
+zK)Pg-9W>PAoot^Sswq)!Nw#&U$6M4=f=M=im<DYa=1Ll-S-$*$4m<ULx+Xs8N_tRZ
+zqLZ~}VX{^dJ>1>M^n|wM!`+RX`gU;ri0+k`nY#ma?g%ZUdW0KRSRJ%k4{0HE#Uxw#
+zke4o7zn!Lx8tLVRjzxYL+9K-XQ=)04=98A9Vnd3i+V5d4XZgeGI_1Q~M>J;ZBkGDC
+zrR8iLr3*}>Vr@pMD~F!bww$ccFJtIIy?(UjkvH0v)4VEZFOGJ@N~nOWN1cUoHb1IE
+z`i}7yNtIYQ8WLg4#<;?1^)N2Nc2XBtnl{#ZRl}=-_JgrHOTsv<fL>SlM78v)!bhr|
+z@tF2(eN2m+@wm&fa8uB>Jnr%;X%5<q@jZ(3J_*?J@t(eOl-C69pb4Hn0ZaZAw8azL
+z;C8Yu`d0QzO8jSTT<W2qt@SN>yOKK7(_Eb`wOVJH-<7eKq9&pAG%t%wpO&t_<eqe`
+zDB%fL^%Gibo9mhJb1k;*=dM_+Z_z}TFP652tZu&~?#zq~mvmxX&{k%+V(DeorcBb?
+zldhX&*G}@fKLro}D}a3Eexy{B?1CqC$5FmXw)x5K#THNUBJC4Td1>-n`o)$#rNv%&
+zN{cPX)Ef6VkuX_{T{Br-ZIiXwHNSAh);<)piBG#?UmHQClhv)*(<A6H^t9%iHpPwW
+zyoVk`Q{1@x!Bq8B9mj8>X7AvDEuO05&Q5jb&@Ww<P9#ioSx)oT@$Z+MB{5Yivb-02
+z_rMt+<>}W03w%AWz}EwWd_8bi;`SxtbG#S5%6r9;`+l(q0luR1D|E`5ihTR}bdQ;@
+zxQZ(aS(NV3khwcJgt4!Lr0!H#$<8wEsggkkA2BsmlfzH|zF`Rc%KXZHCH&~FN*za^
+zFG_#4gFayt|4K*J?#=3<&lm;3(otBgSu|E_f)i?H-(E((Eoe92UdDYt_1!qHD))J>
+zBrL4+g<MMy8TtbTeFDdSoD)tR`wTs7O!3E=VwC-n?(UB>BjJ(neQ!m;WF1-1<A&yO
+z_~Q`^oC_>)E<gyUA!X^o8*7@6s6YLv3VNdPXL!xgbQ#%sv{*#(Cxt9Zk7?-KWBK-X
+zFVMkIcWl0dq#l<LL$4;L=C~%#ciM?eiOtzff8aTx^&LGiCk%Ct{j|(YKsA1vD+VT+
+z`<YHc?*pdxGo567O^iuw%HgFDrtsz`0aMcCW@*+8OPV#q8_k*_SOPDIV+m|HmH<PR
+z*0BWi+`<xg1XuzKVhK{%{1&|gSOU8;h#{~bn1Go6Ci2WY=>bh(S0m8`7N7|%KoeMi
+zCa?faU;&!I0yKdIXaWn+1PFQJIGR8`7O!JIP2gCf36gSntELQ^z%I}P7DN*y<-eWN
+zltB~N1)9JDG=T+Z0t?Ut7N7|%KoeMiCa?faU;&!I0yKdIXaWnO36kNvZJHry0=qyH
+zSP)H+45wb!3_%mf#WVpeXaZVC6QDs8(1IqQ1x-K;nt;~P1k$>ejwZkhnt&EG0WHx4
+z$zk&KdE5b<00(daTEYoZNb8OH+yR~d2Y3Qn@C3AuCqRQIpaoAr3!Z=$Jc0X_Cy>@0
+z9Z!H4JOM3u0$Sn;lERlaB?SNlH~<u=1yJB3*1h3z5lj@wAw&U!i2@0FUOS?IZYBy4
+zOcWrPC_pe#fMB8k!9)Rqi2?)@1qcuYPSO6MkH<L*Qh<+<0tAo(r)ft-NS>CN0({IA
+zAebqTkVKg&u$AtZ0<2q@0>&{@;7Fe-u;nua1Tj;9V5R`UOaTH+K`IzFKr3LV03SmI
+z2tWl1s*BbjrV8*eRe)fsKq5pHVE9yl49(xC3K+#y0f9bMfZ<aGgfLZrV5$JYQ~?51
+zK@$7mZcU7_0(^`WAb=GlXu)6&Vy*xma|H<I3MA;}Q?3BR=L%$K_C8m@DCP<X^tl2V
+zA+CTB<_ZwR75MHIuz((b1xalF5KWB90(|u0&iA;b&wLK*ZzB`*?qRfmAVv!ij20k#
+zv;ZT77RZwHyP*Y+09t?up#@kWv;d3I0z?QczzU%SSU?L>OZWp?3$q3Im@V)SVha-V
+z-h&#%Z~;Ds3lIz!NbEEChGV!Omcj)XvJrf^fME<5IM9a+=nlaJ_O;WL3>RR9o{j<+
+z5YKP{0&qcceK$pOWx4<#(*+371qAiCQy<YEhw%b@j29pnFX%AE3uNsxK3;&OTU+r0
+zq8Tr6ppO^WqSpz*3v8hv#tRt2c!9gIbRoPTUET45RF*l`(}z^5;|rLE`2qy^f|Pe|
+zoR-Ic0X_x{5DXYd@H?LX2DW^_087gA0Rsp4fI-3?U|`D!3~c#;fh`{}NMsMdz+F86
+z1Ltq1?v3sS7%0jzV1Qu200F=t)xPnBR?CC|J|+whOc+SW-N}SOEJqk%g>FwK3>@GS
+z2DW^{Ko%~ngaJNz5Aq2E0z!lVR){bl+@M;YFx*lt69$Z7!T`a9foCDYfaoYYe6rr(
+zj2Pf!!~nsFfy6%JBL=p7!~jdG^$`QcF=F6IA2G1yBL-MfsE-&hju8Vy0muTx9uk`7
+zG?ykA1ANRFAc!&OFLyahf4SMu=xJO3jLtN2x|?b3be*YVx*mUvXK2t7C&pxZTlgYh
+zWNS>`OpU2_B5sz()X&n4<~^%1|0E%4r{w6xOpZ>}?>P;6*@^n+yj6U$yyrFM$nzRA
+YX0{45TVsai>cy&a#Z?ve0wI?F0J5%!fB*mh
+
+delta 579
+zcmXYuT}YEr7{_<c^9G3{if;DO$Cgd7nvfYGv@IcT0?9f!=wi#13b9qIW*>eoiV8Bf
+zd9r8Fz=7#zPADQ?f(Tv;iM>KXUl)2YD42n;iz2$H>^aii@Be$w^FIep;<G(wta%dM
+zB0FpC&m8WAT!rRW(Mnl-Za3aI*ne8w$zm0lDYGEl|1&G&SsjNS@}L&~J8R;yqP;6b
+z&1oXvaKXfUn#WX`c0Nfd@tQesd7KB~&`1H_U0^!))v>i0e#E^nEDJcMlUh`2PAPx4
+zg)2&V_mJ{T@UYf@#WFEtP)}aDmlOPmHh7iX`boNTT@O)2(MLt|leE#%N7R_*5vc9A
+z<k(vs=d!#B_6=BA_EEPdN2zAe!WKWJp&W13d@)-2n&TljUNW(1il-sjUXlmGI{u#G
+z$H3?)trkTd(`x<6l8oQgabAUih9z01uzQ-fR=D;rnP{`w5H~dNjhLC{X|2mkt}#z9
+zboq%gijKbcW<HqVVIvx19)`u!%wc?pu+%x3xw+Z+(Z*9u{R6n#1Xens8){Anyy1ip
+zjJ6B>qG0P~fd^eM19jH~es|FsXOF-$+i29)E6`H#DK2nV6`ko!3S6jyQ8+vz@X~e~
+zost6IE4X+)fc0)T3r}waaNJEj!P^1cR86CwcLLa}phX67p&ITPMdS%Ee(iu1`v>@5
+B=NkY3
 
 diff --git a/tests/egismoc/custom.py b/tests/egismoc/custom.py
-index 3a662380..bc39eadf 100755
+index 3a662380..611578d5 100755
 --- a/tests/egismoc/custom.py
 +++ b/tests/egismoc/custom.py
 @@ -80,9 +80,19 @@ assert d.get_finger_status() == FPrint.FingerStatusFlags.NONE
@@ -2064,10 +3355,14 @@ index 3a662380..bc39eadf 100755
      deserialized_prints.append(FPrint.Print.deserialize(p.serialize()))
      assert deserialized_prints[-1].equal(p)
  del stored
-@@ -98,13 +108,12 @@ print("try to enroll duplicate")
- template = FPrint.Print.new(d)
- template.set_finger(FPrint.Finger.RIGHT_INDEX)
- assert d.get_finger_status() == FPrint.FingerStatusFlags.NONE
+@@ -94,19 +104,62 @@ del deserialized_prints
+ while not identified:
+     ctx.iteration(True)
+ 
+-print("try to enroll duplicate")
+-template = FPrint.Print.new(d)
+-template.set_finger(FPrint.Finger.RIGHT_INDEX)
+-assert d.get_finger_status() == FPrint.FingerStatusFlags.NONE
 -try:
 -    d.enroll_sync(template, None, enroll_progress, None)
 -except GLib.Error as error:
@@ -2075,15 +3370,67 @@ index 3a662380..bc39eadf 100755
 -                         FPrint.DeviceError.DATA_DUPLICATE)
 -except Exception as exc:
 -    raise
-+# the sensor proves that it knows this finger, so its print is used
-+shared = d.enroll_sync(template, None, enroll_progress, None)
-+assert shared.equal(p1)
-+owner, sensor = shared.props.description.rsplit(":", 1)
-+assert owner == "egismoc:shared"
+-assert d.get_finger_status() == FPrint.FingerStatusFlags.NONE
+-print("duplicate enroll attempt done")
++def enroll_known(expected_stages):
++    stages = []
++    template = FPrint.Print.new(d)
++    template.set_finger(FPrint.Finger.RIGHT_INDEX)
++    try:
++        return d.enroll_sync(template, None,
++                             lambda dev, stage, *args: stages.append(stage), None)
++    finally:
++        assert d.get_finger_status() == FPrint.FingerStatusFlags.NONE
++        assert sorted(set(stages)) == expected_stages, stages
++
++def with_description(source, description):
++    changed = FPrint.Print.deserialize(source.serialize())
++    changed.props.description = description
++    return changed
++
++all_stages = list(range(1, d.get_nr_enroll_stages() + 1))
++assert all_stages[-1] == 10
++sensor = p1.props.description.split(":")[-1]
 +assert p1.props.description == "egismoc:owned:" + sensor
- assert d.get_finger_status() == FPrint.FingerStatusFlags.NONE
- print("duplicate enroll attempt done")
++
++print("the claim to know a finger is forged, at the first touch or after a bad one")
++for expected_stages in ([], [0]):
++    try:
++        enroll_known(expected_stages)
++    except GLib.Error as error:
++        assert error.matches(FPrint.DeviceError.quark(), FPrint.DeviceError.UNTRUSTED), error
++    else:
++        raise AssertionError("forged claim was accepted")
++
++print("enroll a known finger, the sensor refuses")
++# the sensor has proven that it knows this finger, so its print is used
++for expected_stages in ([], all_stages):
++    shared = enroll_known(expected_stages)
++    assert shared.equal(p1)
++    assert shared.props.description == "egismoc:shared:" + sensor
++
++print("enroll a known finger")
++both = enroll_known(all_stages)
++assert not both.equal(p1)
++prefix, owned, alias, bound_to = both.props.description.split(":")
++assert (prefix, owned, bound_to) == ("egismoc", "owned", sensor)
++assert len(alias) == 64
++
++print("the sensor names the other template of that finger")
++verify_res, verify_print = d.verify_sync(both)
++assert verify_res == True
++assert verify_print.equal(both)
++for description in (f"egismoc:owned:{alias}:" + "0" * 64,
++                    f"egismoc:owned:{'0' * 64}:{sensor}"):
++    verify_res, verify_print = d.verify_sync(with_description(both, description))
++    assert verify_res == False
++
++print("deleting it leaves the other template alone")
++d.delete_print_sync(both)
++print("enrolling a known finger done")
  
+ print("listing - device should still only have 1 print")
+ stored = d.list_prints_sync()
 diff --git a/tests/meson.build b/tests/meson.build
 index 986044d5..197d141e 100644
 --- a/tests/meson.build

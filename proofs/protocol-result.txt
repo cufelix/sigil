@@ -1,4 +1,5 @@
-this driver                     PROVED  every match is genuine and fresh
-claim signatures not verified   BROKEN  anyone can fake a match (expected)
-prints not bound to a sensor    BROKEN  anyone can fake a match (expected)
+this driver                     PROVED  only enrolled templates unlock
+claim signatures not verified   BROKEN  a match can be faked (expected)
+prints not bound to a sensor    BROKEN  a match can be faked (expected)
 connection reused               BROKEN  old answers can be replayed (expected)
+second template not verified    BROKEN  other fingers can unlock (expected)

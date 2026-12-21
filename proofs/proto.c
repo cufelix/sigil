@@ -224,3 +224,112 @@ prove_delete_policy (void)
   claim ((egis_delete_policy (owner) == EGIS_DELETE_ERASE) == (owner == EGIS_OWNER_HOST),
          "erase if and only if it is ours");
 }
+
+/*
+ * P11: one more touch. Together with the start (nothing done), this is an induction
+ * over enrollments of any length: a template is only stored once the sensor has
+ * merged as many touches as it asked for, and only good touches count.
+ */
+void
+prove_capture (void)
+{
+  size_t len;
+  uint8_t *buf = any_response (&len);
+  EgisProgress before = { nondet_u32 (), nondet_u32 () };
+  EgisProgress p = before;
+  bool good = egis_status (buf, len) == EGIS_STATUS_OK;
+  EgisCapture result;
+
+  assume (before.done < before.total && before.total <= EGIS_MAX_CAPTURES);
+  result = egis_capture_next (&p, buf, len);
+
+  if (result == EGIS_CAPTURE_AGAIN)
+    claim (p.done == before.done && p.total == before.total, "a bad touch changes nothing");
+  else
+    {
+      claim (good, "only good touches count");
+      claim (p.done > before.done, "each one is progress");
+      claim (p.total <= EGIS_MAX_CAPTURES, "the end is in reach");
+      claim ((result == EGIS_CAPTURE_COMPLETE) == (p.done == p.total),
+             "complete if and only if nothing is missing");
+    }
+  if (result == EGIS_CAPTURE_ADDED)
+    claim (p.done < p.total, "the invariant is preserved");
+  if (result != EGIS_CAPTURE_AGAIN && len == EGIS_HEADER + 4)
+    claim (p.done == buf[14] && p.total == buf[15], "the count is that of the sensor");
+}
+
+/* P12: the mark of a print survives being written and read, for all of its values */
+void
+prove_mark_round_trip (void)
+{
+  EgisMark in, out;
+  char text[EGIS_MARK_MAX];
+  size_t k = nondet_size ();
+  size_t len;
+
+  __CPROVER_havoc_object (&in);
+  in.has_alias = nondet_bool ();
+  assume (in.owner == EGIS_OWNER_HOST || (in.owner == EGIS_OWNER_SHARED && !in.has_alias));
+  assume (k < 32);
+
+  len = egis_build_mark (text, &in);
+  claim (len < sizeof (text) && text[len] == 0, "terminated, within the buffer");
+  egis_parse_mark (text, len, &out);
+  claim (out.owner == in.owner && out.has_alias == in.has_alias, "same owner");
+  claim (out.sensor[k] == in.sensor[k], "same sensor");
+  if (in.has_alias)
+    claim (out.alias[k] == in.alias[k], "same alias");
+}
+
+/* P13: any other text is read safely, and only exact marks have an owner */
+void
+prove_mark_parse (void)
+{
+  size_t len;
+  char *text = (char *) any_buffer (&len, 2 * EGIS_MARK_MAX);
+  EgisMark mark;
+
+  egis_parse_mark (text, len, &mark);
+  if (mark.owner != EGIS_OWNER_UNKNOWN)
+    {
+      char again[EGIS_MARK_MAX];
+      size_t k = nondet_size ();
+
+      claim (egis_build_mark (again, &mark) == len, "exact size");
+      assume (k < len);
+      claim (again[k] == text[k], "each character is what we would have written");
+    }
+  if (mark.has_alias)
+    claim (mark.owner == EGIS_OWNER_HOST && len == 14 + 64 + 1 + 64, "alias only with our own");
+  if (mark.owner == EGIS_OWNER_HOST)
+    claim (text[8] == 'o' && text[13] == ':', "ours only if it says so");
+}
+
+/* P14: a match counts if and only if it is of this sensor and of a template of the print */
+void
+prove_accepts (void)
+{
+  EgisMark mark;
+  uint8_t id[32], sensor[32], matched[32];
+  bool same_id = true, same_alias = true, same_sensor = true;
+
+  __CPROVER_havoc_object (&mark);
+  mark.has_alias = nondet_bool ();
+  __CPROVER_havoc_object (id);
+  __CPROVER_havoc_object (sensor);
+  __CPROVER_havoc_object (matched);
+  for (int i = 0; i < 32; i++)
+    {
+      same_id = same_id && matched[i] == id[i];
+      same_alias = same_alias && matched[i] == mark.alias[i];
+      same_sensor = same_sensor && sensor[i] == mark.sensor[i];
+    }
+
+  claim (egis_accepts (&mark, id, sensor, matched) ==
+         (mark.owner != EGIS_OWNER_UNKNOWN && same_sensor &&
+          (same_id || (mark.has_alias && same_alias))),
+         "accepted if and only if sensor and template ID belong to the print");
+  if (egis_accepts (&mark, id, sensor, matched))
+    claim (mark.owner != EGIS_OWNER_UNKNOWN, "never for a print without a mark");
+}

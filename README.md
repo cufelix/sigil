@@ -88,6 +88,8 @@ proofs/protocol.sh                           # needs ProVerif 2.05
 sudo tests/stress.py                         # real sensor, no finger needed
 ```
 
+In the full test suite of libfprint, `metainfo-validate` can fail: it looks up a link to libfprint's issue tracker, and that server does not always answer it. The file itself is valid (`appstreamcli validate --no-net`), and it is not part of sigil.
+
 Erasing the whole sensor is refused unless `EGISMOC_ALLOW_CLEAR_STORAGE=1` is set for fprintd. Do not run the `custom.py` scripts of libfprint on a sensor that you share with Windows. They erase it.
 
 ## How it works

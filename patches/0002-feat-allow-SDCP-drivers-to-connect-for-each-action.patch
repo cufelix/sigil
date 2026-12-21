@@ -1,0 +1,286 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: cufelix <cufelix@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 03:29:43 +0100
+Subject: [PATCH] feat: allow SDCP drivers to connect for each action
+
+Also add a way to enroll a finger using the print that is already on the device, and do not hand unknown prints to callers which would delete them.
+
+Claude-Session: https://claude.ai/code/session_016qAn6XTUJVra7WJufpRUkG
+---
+ libfprint/fpi-sdcp-device.c | 132 +++++++++++++++++++++++++++---------
+ libfprint/fpi-sdcp-device.h |  10 +++
+ 2 files changed, 110 insertions(+), 32 deletions(-)
+
+diff --git a/libfprint/fpi-sdcp-device.c b/libfprint/fpi-sdcp-device.c
+index 82384dc7..f75afb1f 100644
+--- a/libfprint/fpi-sdcp-device.c
++++ b/libfprint/fpi-sdcp-device.c
+@@ -183,6 +183,9 @@ fpi_sdcp_device_open (FpSdcpDevice *self)
+   cls->open (self);
+ }
+ 
++static void connect_finished (FpSdcpDevice *self,
++                              GError       *error);
++
+ void
+ fpi_sdcp_device_connect (FpSdcpDevice *self)
+ {
+@@ -200,9 +203,7 @@ fpi_sdcp_device_connect (FpSdcpDevice *self)
+       fpi_sdcp_generate_host_key (&priv->host_private_key, &priv->host_public_key, &error);
+       if (error)
+         {
+-          fpi_sdcp_device_connect_complete (self,
+-                                            NULL, NULL, NULL,
+-                                            error);
++          connect_finished (self, error);
+           return;
+         }
+ 
+@@ -210,9 +211,7 @@ fpi_sdcp_device_connect (FpSdcpDevice *self)
+       priv->host_random = fpi_sdcp_generate_random (&error);
+       if (error)
+         {
+-          fpi_sdcp_device_connect_complete (self,
+-                                            NULL, NULL, NULL,
+-                                            error);
++          connect_finished (self, error);
+           return;
+         }
+     }
+@@ -291,7 +290,10 @@ fpi_sdcp_device_enroll (FpSdcpDevice *self)
+   fpi_print_set_device_stored (print, FALSE);
+   g_object_set (print, "fpi-data", NULL, NULL);
+ 
+-  cls->enroll (self);
++  if (cls->connect_per_action)
++    fpi_sdcp_device_connect (self);
++  else
++    cls->enroll (self);
+ }
+ 
+ void
+@@ -328,7 +330,33 @@ fpi_sdcp_device_identify (FpSdcpDevice *self)
+       priv->identify_nonce = g_bytes_new (test_identify_nonce, sizeof (test_identify_nonce));
+     }
+ 
+-  cls->identify (self);
++  if (cls->connect_per_action)
++    fpi_sdcp_device_connect (self);
++  else
++    cls->identify (self);
++}
++
++/* Continue with whatever the SDCP connection was needed for */
++static void
++connect_finished (FpSdcpDevice *self,
++                  GError       *error)
++{
++  FpDevice *device = FP_DEVICE (self);
++  FpSdcpDevicePrivate *priv = fp_sdcp_device_get_instance_private (self);
++  FpSdcpDeviceClass *cls = FP_SDCP_DEVICE_GET_CLASS (self);
++
++  g_clear_pointer (&priv->host_private_key, g_bytes_unref);
++  g_clear_pointer (&priv->host_public_key, g_bytes_unref);
++  g_clear_pointer (&priv->host_random, g_bytes_unref);
++
++  if (fpi_device_get_current_action (device) == FPI_DEVICE_ACTION_OPEN)
++    fpi_device_open_complete (device, error);
++  else if (error)
++    fpi_device_action_error (device, error);
++  else if (fpi_device_get_current_action (device) == FPI_DEVICE_ACTION_ENROLL)
++    cls->enroll (self);
++  else
++    cls->identify (self);
+ }
+ 
+ /*********************************************************/
+@@ -358,8 +386,9 @@ fpi_sdcp_device_open_complete (FpSdcpDevice *self,
+       if (cls->reconnect && application_secret)
+         fpi_sdcp_device_reconnect (self);
+ 
+-      /* Connect if we don't already have an application_secret */
+-      else if (!application_secret)
++      /* Connect if we don't already have an application_secret, or always
++       * if the device needs it */
++      else if (!application_secret || cls->connect_per_action)
+         fpi_sdcp_device_connect (self);
+ 
+       /* Complete open if we are already connected */
+@@ -489,11 +518,15 @@ fpi_sdcp_device_connect_complete (FpSdcpDevice *self,
+   FpSdcpDeviceClass *cls = FP_SDCP_DEVICE_GET_CLASS (self);
+ 
+   g_autoptr(GBytes) application_secret = NULL;
++  g_autoptr(GError) verify_error = NULL;
+   FpiDeviceAction action;
+ 
+   action = fpi_device_get_current_action (FP_DEVICE (self));
+ 
+-  g_return_if_fail (action == FPI_DEVICE_ACTION_OPEN);
++  g_return_if_fail (action == FPI_DEVICE_ACTION_OPEN ||
++                    action == FPI_DEVICE_ACTION_ENROLL ||
++                    action == FPI_DEVICE_ACTION_VERIFY ||
++                    action == FPI_DEVICE_ACTION_IDENTIFY);
+   g_return_if_fail (priv->host_private_key);
+   g_return_if_fail (priv->host_random);
+ 
+@@ -501,13 +534,10 @@ fpi_sdcp_device_connect_complete (FpSdcpDevice *self,
+     {
+       if (device_random || claim || mac)
+         {
+-          g_clear_pointer (&device_random, g_bytes_unref);
+-          g_clear_pointer (&claim, fpi_sdcp_claim_free);
+-          g_clear_pointer (&mac, g_bytes_unref);
+           fp_warn ("Driver provided SDCP Connect information but also reported error.");
+         }
+ 
+-      fpi_device_open_complete (FP_DEVICE (self), error);
++      connect_finished (self, error);
+       return;
+     }
+ 
+@@ -516,12 +546,9 @@ fpi_sdcp_device_connect_complete (FpSdcpDevice *self,
+        !claim->firmware_hash || !claim->model_signature || !claim->device_signature))
+     {
+       fp_dbg ("Driver did not provide all required information to callback; returning error instead.");
+-      g_clear_pointer (&device_random, g_bytes_unref);
+-      g_clear_pointer (&claim, fpi_sdcp_claim_free);
+-      g_clear_pointer (&mac, g_bytes_unref);
+ 
+-      fpi_device_open_complete (FP_DEVICE (self),
+-                                fpi_device_error_new_msg (FP_DEVICE_ERROR_GENERAL,
++      connect_finished (self,
++                        fpi_device_error_new_msg (FP_DEVICE_ERROR_GENERAL,
+                                                           "Driver called connect complete with "
+                                                           "incomplete arguments"));
+       return;
+@@ -536,23 +563,18 @@ fpi_sdcp_device_connect_complete (FpSdcpDevice *self,
+                                 !cls->ignore_device_certificate,
+                                 !cls->ignore_device_signatures,
+                                 &application_secret,
+-                                &error))
++                                &verify_error))
+     {
+-      fpi_device_open_complete (FP_DEVICE (self),
+-                                fpi_device_error_new_msg (FP_DEVICE_ERROR_UNTRUSTED,
++      connect_finished (self,
++                        fpi_device_error_new_msg (FP_DEVICE_ERROR_UNTRUSTED,
+                                                           "SDCP Connect verification failed: %s",
+-                                                          error->message));
++                                                          verify_error->message));
+       return;
+     }
+ 
+   fpi_sdcp_device_set_application_secret (self, application_secret);
+ 
+-  /* Clear no longer needed private data */
+-  g_clear_pointer (&priv->host_private_key, g_bytes_unref);
+-  g_clear_pointer (&priv->host_public_key, g_bytes_unref);
+-  g_clear_pointer (&priv->host_random, g_bytes_unref);
+-
+-  fpi_device_open_complete (FP_DEVICE (self), NULL);
++  connect_finished (self, NULL);
+ }
+ 
+ /**
+@@ -765,6 +787,46 @@ fpi_sdcp_device_enroll_commit_complete (FpSdcpDevice *self,
+   fpi_device_enroll_complete (FP_DEVICE (self), g_object_ref (print), NULL);
+ }
+ 
++/**
++ * fpi_sdcp_device_enroll_existing:
++ * @self: a #FpSdcpDevice fingerprint device
++ * @nonce: (transfer none): The nonce that was sent to the device
++ * @id: (transfer none): the ID of the matching print as reported by the device
++ * @mac: (transfer none): MAC authenticating the message
++ * @error: (out): #GError in case the return value is %FALSE
++ *
++ * Use a print that already is on the device for the current enroll operation,
++ * instead of storing a second template of the same finger. The driver has to
++ * complete the operation using fpi_device_enroll_complete().
++ *
++ * Returns: %TRUE if the device proved that the finger matches @id
++ */
++gboolean
++fpi_sdcp_device_enroll_existing (FpSdcpDevice *self,
++                                 GBytes       *nonce,
++                                 GBytes       *id,
++                                 GBytes       *mac,
++                                 GError      **error)
++{
++  g_autoptr(GBytes) application_secret = NULL;
++  FpPrint *print;
++
++  g_return_val_if_fail (FP_IS_SDCP_DEVICE (self), FALSE);
++  g_return_val_if_fail (fpi_device_get_current_action (FP_DEVICE (self)) == FPI_DEVICE_ACTION_ENROLL, FALSE);
++
++  fpi_sdcp_device_get_application_secret (self, &application_secret);
++  g_return_val_if_fail (application_secret != NULL, FALSE);
++
++  if (!fpi_sdcp_verify_identify (application_secret, nonce, id, mac, error))
++    return FALSE;
++
++  fpi_device_get_enroll_data (FP_DEVICE (self), &print);
++  fpi_sdcp_device_set_print_id (print, id);
++  fpi_print_set_type (print, FPI_PRINT_SDCP);
++  fpi_print_set_device_stored (print, TRUE);
++  return TRUE;
++}
++
+ /**
+  * fpi_sdcp_device_identify_retry:
+  * @self: a #FpSdcpDevice fingerprint device
+@@ -905,8 +967,14 @@ fpi_sdcp_device_identify_complete (FpSdcpDevice *self,
+             }
+         }
+ 
+-      /* Print wasn't in database. */
+-      fpi_device_identify_report (FP_DEVICE (self), NULL, identified_print, NULL);
++      /*
++       * Print wasn't in database. Do not report it as the scanned print: before
++       * enrolling, fprintd deletes such a print from the device assuming that it
++       * is garbage. SDCP devices are commonly shared with Windows Hello though,
++       * so it may just as well be in use over there.
++       */
++      g_object_unref (g_object_ref_sink (identified_print));
++      fpi_device_identify_report (FP_DEVICE (self), NULL, NULL, NULL);
+       fpi_device_identify_complete (FP_DEVICE (self), NULL);
+     }
+ }
+diff --git a/libfprint/fpi-sdcp-device.h b/libfprint/fpi-sdcp-device.h
+index de0c814a..4f2c229b 100644
+--- a/libfprint/fpi-sdcp-device.h
++++ b/libfprint/fpi-sdcp-device.h
+@@ -76,6 +76,10 @@ G_DEFINE_AUTOPTR_CLEANUP_FUNC (FpiSdcpClaim, fpi_sdcp_claim_free)
+  *   #FpiSdcpClaim.model_certificate against the SDCP truststore.
+  * @ignore_device_signatures: Set to %TRUE to skip verifying the device's
+  *   #FpiSdcpClaim.model_signature and #FpiSdcpClaim.device_signature.
++ * @connect_per_action: Set to %TRUE to @connect again before each enroll,
++ *   verify and identify action, in addition to the one when opening the device.
++ *   Required for devices whose Identify command does not honour the nonce: for
++ *   those the freshness of the session is the only protection against replay.
+  * @open: Open the device. Similar to #FpDeviceClass.open except that
+  *   completion with fpi_sdcp_device_open_complete() will also take care of
+  *   executing @connect and @reconnect as necessary.
+@@ -129,6 +133,7 @@ struct _FpSdcpDeviceClass
+ 
+   gboolean      ignore_device_certificate;
+   gboolean      ignore_device_signatures;
++  gboolean      connect_per_action;
+ 
+   void          (*open)          (FpSdcpDevice *sdcp_device);
+   void          (*connect)       (FpSdcpDevice *sdcp_device);
+@@ -172,6 +177,11 @@ void fpi_sdcp_device_get_identify_data (FpSdcpDevice *self,
+                                         GBytes      **nonce);
+ void fpi_sdcp_device_set_identify_data (FpSdcpDevice *self,
+                                         GBytes       *nonce);
++gboolean fpi_sdcp_device_enroll_existing (FpSdcpDevice *self,
++                                          GBytes       *nonce,
++                                          GBytes       *id,
++                                          GBytes       *mac,
++                                          GError      **error);
+ void fpi_sdcp_device_identify_retry (FpSdcpDevice *self,
+                                      GError       *error);
+ void fpi_sdcp_device_identify_complete (FpSdcpDevice *self,
+-- 
+2.43.0
+

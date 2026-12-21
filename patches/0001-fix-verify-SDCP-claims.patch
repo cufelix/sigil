@@ -1,0 +1,934 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: cufelix <cufelix@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 03:29:43 +0100
+Subject: [PATCH] fix: verify SDCP claims
+
+Check the model and device signatures, pass the KDF context as a single parameter (OpenSSL before 3.1 ignores repeated ones), compare MACs in constant time, do not free the certificate parameters twice, never cache an incomplete truststore, check OpenSSL results for errors, pad short private keys and keep secrets out of the debug log.
+
+Claude-Session: https://claude.ai/code/session_016qAn6XTUJVra7WJufpRUkG
+---
+ libfprint/drivers/virtual-sdcp.c |   3 +-
+ libfprint/fpi-sdcp.c             | 441 +++++++++++++++----------------
+ libfprint/fpi-sdcp.h             |   7 +
+ tests/test-fpi-sdcp.c            | 181 ++++++++++++-
+ 4 files changed, 409 insertions(+), 223 deletions(-)
+
+diff --git a/libfprint/drivers/virtual-sdcp.c b/libfprint/drivers/virtual-sdcp.c
+index 1808a9a8..5c553649 100644
+--- a/libfprint/drivers/virtual-sdcp.c
++++ b/libfprint/drivers/virtual-sdcp.c
+@@ -324,7 +324,8 @@ fpi_device_virtual_sdcp_class_init (FpDeviceVirtualSdcpClass *klass)
+   dev_class->scan_type = FP_SCAN_TYPE_PRESS;
+ 
+   sdcp_dev_class->ignore_device_certificate = FALSE;
+-  sdcp_dev_class->ignore_device_signatures = FALSE;
++  /* The model signature in virtual-sdcp.h is not a valid one */
++  sdcp_dev_class->ignore_device_signatures = TRUE;
+ 
+   sdcp_dev_class->open = dev_open;
+   sdcp_dev_class->connect = dev_connect;
+diff --git a/libfprint/fpi-sdcp.c b/libfprint/fpi-sdcp.c
+index c02a2f55..ad4e7427 100644
+--- a/libfprint/fpi-sdcp.c
++++ b/libfprint/fpi-sdcp.c
+@@ -68,157 +68,148 @@ print_certificate (X509 *certificate)
+ 
+ /******************************************************************************/
+ 
++/*
++ * Verify an ECDSA signature in the raw (r || s) form that is used by SDCP over
++ * SHA256 (prefix || data_a || data_b).
++ */
+ static gboolean
+-fpi_sdcp_verify_signature (EVP_PKEY    *pkey,
+-                           const gchar *label,
+-                           GBytes      *data_a,
+-                           GBytes      *data_b,
+-                           GBytes      *signature,
+-                           GError     **error)
++fpi_sdcp_verify_signature (EVP_PKEY     *pkey,
++                           const gchar  *what,
++                           const guint8 *prefix,
++                           gsize         prefix_len,
++                           GBytes       *data_a,
++                           GBytes       *data_b,
++                           GBytes       *signature,
++                           GError      **error)
+ {
+   EVP_MD_CTX *mdctx = NULL;
+-  EVP_PKEY_CTX *pctx = NULL;
+-
+-  mdctx = EVP_MD_CTX_create ();
+-  pctx = EVP_PKEY_CTX_new (pkey, NULL);
+-  EVP_MD_CTX_set_pkey_ctx (mdctx, pctx);
++  ECDSA_SIG *sig = NULL;
++  BIGNUM *r = NULL;
++  BIGNUM *s = NULL;
++  guint8 *der = NULL;
++  int der_len = 0;
++  gboolean valid = FALSE;
++  gsize signature_len = 0;
++  const guint8 *signature_ptr = g_bytes_get_data (signature, &signature_len);
++
++  if (signature_len != SDCP_SIGNATURE_SIZE)
++    goto out;
+ 
+-  if (!EVP_DigestVerifyInit (mdctx, NULL, EVP_sha256 (), NULL, pkey))
+-    goto out_error;
++  /* OpenSSL wants the signature to be DER encoded */
++  sig = ECDSA_SIG_new ();
++  r = BN_bin2bn (signature_ptr, SDCP_SIGNATURE_SIZE / 2, NULL);
++  s = BN_bin2bn (signature_ptr + SDCP_SIGNATURE_SIZE / 2, SDCP_SIGNATURE_SIZE / 2, NULL);
++  if (!sig || !r || !s || ECDSA_SIG_set0 (sig, r, s) != 1)
++    goto out;
++  r = s = NULL; /* now owned by sig */
+ 
+-  if (label)
+-    if (!EVP_DigestVerifyUpdate (mdctx, label, strlen (label)))
+-      goto out_error;
++  der_len = i2d_ECDSA_SIG (sig, &der);
++  if (der_len <= 0)
++    goto out;
+ 
+-  if (data_a)
+-    {
+-      if (!EVP_DigestVerifyUpdate (mdctx,
+-                                   g_bytes_get_data (data_a, NULL),
+-                                   g_bytes_get_size (data_a)))
+-        goto out_error;
+-    }
++  mdctx = EVP_MD_CTX_new ();
++  if (!mdctx || EVP_DigestVerifyInit (mdctx, NULL, EVP_sha256 (), NULL, pkey) != 1)
++    goto out;
+ 
+-  if (data_b)
+-    {
+-      if (!EVP_DigestVerifyUpdate (mdctx,
+-                                   g_bytes_get_data (data_b, NULL),
+-                                   g_bytes_get_size (data_b)))
+-        goto out_error;
+-    }
++  if (prefix_len && EVP_DigestVerifyUpdate (mdctx, prefix, prefix_len) != 1)
++    goto out;
+ 
+-  if (!EVP_DigestVerifyUpdate (mdctx,
+-                               g_bytes_get_data (signature, NULL),
+-                               g_bytes_get_size (signature)))
+-    goto out_error;
++  if (EVP_DigestVerifyUpdate (mdctx,
++                              g_bytes_get_data (data_a, NULL),
++                              g_bytes_get_size (data_a)) != 1)
++    goto out;
+ 
+-  EVP_PKEY_CTX_free (pctx);
+-  EVP_MD_CTX_free (mdctx);
++  if (data_b &&
++      EVP_DigestVerifyUpdate (mdctx,
++                              g_bytes_get_data (data_b, NULL),
++                              g_bytes_get_size (data_b)) != 1)
++    goto out;
+ 
+-  return TRUE;
++  /* 0 is an invalid signature and negative values are errors; only 1 is valid */
++  valid = EVP_DigestVerifyFinal (mdctx, der, der_len) == 1;
+ 
+-out_error:
+-  g_propagate_error (error,
+-                     fpi_device_error_new_msg (FP_DEVICE_ERROR_UNTRUSTED,
+-                                               "OpenSSL error verifying signature for label '%s'",
+-                                               label));
+-  print_openssl_errors ();
+-  g_clear_pointer (&pctx, EVP_PKEY_CTX_free);
+-  g_clear_pointer (&mdctx, EVP_MD_CTX_free);
+-  return FALSE;
++out:
++  if (!valid)
++    {
++      g_set_error (error, FP_DEVICE_ERROR, FP_DEVICE_ERROR_UNTRUSTED,
++                   "SDCP %s signature verification failed", what);
++      print_openssl_errors ();
++    }
++  BN_free (r);
++  BN_free (s);
++  ECDSA_SIG_free (sig);
++  OPENSSL_free (der);
++  EVP_MD_CTX_free (mdctx);
++  return valid;
+ }
+ 
+-static X509_STORE *truststore = NULL;
++static gboolean
++fpi_sdcp_mac_equal (GBytes *a, GBytes *b)
++{
++  return g_bytes_get_size (a) == SDCP_MAC_SIZE &&
++         g_bytes_get_size (b) == SDCP_MAC_SIZE &&
++         CRYPTO_memcmp (g_bytes_get_data (a, NULL),
++                        g_bytes_get_data (b, NULL),
++                        SDCP_MAC_SIZE) == 0;
++}
+ 
++/* Returns: (transfer none): the store with the certificates of the vendors' CAs */
+ static X509_STORE *
+ fpi_sdcp_get_truststore (GError **error)
+ {
+-  g_autoptr(GResource) truststore_resource = NULL;
+-  const gchar *truststore_resource_path = "/org/freedesktop/fprint/sdcp/truststore/";
+-  char **trustcert_names = NULL;
+-  gchar *trustcert_path = NULL;
+-  GBytes *trustcert_gb = NULL;
+-  const gchar *trustcert_ptr;
+-  gsize trustcert_len = 0;
+-  BIO *bio = NULL;
+-  X509 *trustcert = NULL;
++  static X509_STORE *truststore = NULL;
++  static const gchar path[] = "/org/freedesktop/fprint/sdcp/truststore/";
++  GResource *resource = NULL;
++  X509_STORE *store = NULL;
++
++  g_auto(GStrv) names = NULL;
+ 
+   if (truststore)
+     return truststore;
+ 
+-  truststore = X509_STORE_new ();
+-  if (!truststore)
+-    {
+-      g_propagate_error (error,
+-                         fpi_device_error_new_msg (FP_DEVICE_ERROR_UNTRUSTED,
+-                                                   "Failed initializing SDCP X509 certificate store"));
+-      goto out;
+-    }
+-
+   fpi_sdcp_truststore_register_resource ();
+-  truststore_resource = fpi_sdcp_truststore_get_resource ();
+-  trustcert_names = g_resources_enumerate_children (truststore_resource_path,
+-                                                    G_RESOURCE_LOOKUP_FLAGS_NONE, error);
+-  if (*error)
+-    {
+-      g_propagate_error (error,
+-                         fpi_device_error_new_msg (FP_DEVICE_ERROR_UNTRUSTED,
+-                                                   "Error loading SDCP truststore certificates: %s",
+-                                                   (*error)->message));
+-      goto out;
+-    }
+-  for (int i = 0; trustcert_names[i]; i++)
++  resource = fpi_sdcp_truststore_get_resource ();
++  names = g_resource_enumerate_children (resource, path, G_RESOURCE_LOOKUP_FLAGS_NONE, error);
++  if (!names)
++    return NULL;
++
++  store = X509_STORE_new ();
++  for (int i = 0; store && names[i]; i++)
+     {
+-      fp_dbg ("Adding certificate to SDCP truststore: %s", trustcert_names[i]);
+-      trustcert_path = g_strconcat (truststore_resource_path, trustcert_names[i], NULL);
+-      trustcert_gb = g_resource_lookup_data (truststore_resource, trustcert_path, 0, error);
+-      if (*error)
++      g_autofree gchar *name = g_strconcat (path, names[i], NULL);
++      g_autoptr(GBytes) pem = g_resource_lookup_data (resource, name,
++                                                      G_RESOURCE_LOOKUP_FLAGS_NONE, error);
++      BIO *bio = NULL;
++      X509 *cert = NULL;
++      gboolean added;
++
++      if (!pem)
+         {
+-          g_propagate_error (error,
+-                             fpi_device_error_new_msg (FP_DEVICE_ERROR_UNTRUSTED,
+-                                                       "Error loading SDCP truststore "
+-                                                       "certificate '%s': %s",
+-                                                       trustcert_names[i], (*error)->message));
+-          goto out;
++          X509_STORE_free (store);
++          return NULL;
+         }
+-      g_free (trustcert_path);
+-
+-      trustcert_ptr = g_bytes_get_data (trustcert_gb, &trustcert_len);
+-      //fp_dbg ("%s:\n%s", trustcert_names[i], trustcert_ptr);
+ 
+-      bio = BIO_new (BIO_s_mem ());
+-      if (BIO_write (bio, trustcert_ptr, trustcert_len) != trustcert_len)
+-        {
+-          g_propagate_error (error,
+-                             fpi_device_error_new_msg (FP_DEVICE_ERROR_UNTRUSTED,
+-                                                       "Failed reading '%s' to buffer",
+-                                                       trustcert_names[i]));
+-          goto out;
+-        }
+-      g_bytes_unref (trustcert_gb);
+-      trustcert = PEM_read_bio_X509 (bio, NULL, NULL, NULL);
+-      //print_certificate (trustcert);
+-      if (!X509_STORE_add_cert (truststore, trustcert))
+-        {
+-          g_propagate_error (error,
+-                             fpi_device_error_new_msg (FP_DEVICE_ERROR_UNTRUSTED,
+-                                                       "Failed adding '%s' to X509 store",
+-                                                       trustcert_names[i]));
+-          goto out;
+-        }
++      bio = BIO_new_mem_buf (g_bytes_get_data (pem, NULL), g_bytes_get_size (pem));
++      cert = bio ? PEM_read_bio_X509 (bio, NULL, NULL, NULL) : NULL;
++      added = cert && X509_STORE_add_cert (store, cert) == 1;
++      X509_free (cert);
+       BIO_free (bio);
+-      X509_free (trustcert);
++
++      /* Never go on with an incomplete store */
++      if (!added)
++        g_clear_pointer (&store, X509_STORE_free);
+     }
+ 
+-  g_strfreev (trustcert_names);
+-  g_resource_unref (truststore_resource);
++  if (!store)
++    {
++      g_set_error_literal (error, FP_DEVICE_ERROR, FP_DEVICE_ERROR_UNTRUSTED,
++                           "Failed to load the SDCP truststore");
++      print_openssl_errors ();
++      return NULL;
++    }
+ 
++  truststore = store;
+   return truststore;
+-
+-out:
+-  print_openssl_errors ();
+-  g_clear_pointer (&trustcert_names, g_strfreev);
+-  g_clear_pointer (&trustcert, X509_free);
+-  return NULL;
+ }
+ 
+ static gboolean
+@@ -230,8 +221,8 @@ fpi_sdcp_verify_certificate (X509    *certificate,
+   X509_STORE_CTX *ctx = NULL;
+ 
+   sdcp_truststore = fpi_sdcp_get_truststore (error);
+-  if (*error)
+-    goto out_error;
++  if (!sdcp_truststore)
++    return FALSE;
+ 
+   param = X509_VERIFY_PARAM_new ();
+   if (!param)
+@@ -257,13 +248,15 @@ fpi_sdcp_verify_certificate (X509    *certificate,
+   if (!X509_STORE_set1_param (sdcp_truststore, param))
+     goto out_error;
+ 
+-  X509_VERIFY_PARAM_free (param);
++  g_clear_pointer (&param, X509_VERIFY_PARAM_free);
+   ctx = X509_STORE_CTX_new ();
++  if (!ctx)
++    goto out_error;
+ 
+-  if(!X509_STORE_CTX_init (ctx, sdcp_truststore, certificate, NULL))
++  if (!X509_STORE_CTX_init (ctx, sdcp_truststore, certificate, NULL))
+     goto out_verify_error;
+ 
+-  if (!X509_verify_cert (ctx))
++  if (X509_verify_cert (ctx) != 1)
+     goto out_verify_error;
+ 
+   X509_STORE_CTX_free (ctx);
+@@ -299,6 +292,7 @@ fpi_sdcp_kdf (GBytes      *key,
+   guint8 *secret = NULL;
+   EVP_KDF *kdf;
+   EVP_KDF_CTX *kdf_ctx;
++  g_autoptr(GByteArray) context = g_byte_array_new ();
+   OSSL_PARAM params[8];
+   int i = 0;
+ 
+@@ -318,15 +312,17 @@ fpi_sdcp_kdf (GBytes      *key,
+                                                    (void *) label,
+                                                    strlen (label));
+ 
++  /*
++   * Pass the context as a single parameter. OpenSSL only concatenates repeated
++   * OSSL_KDF_PARAM_INFO since 3.1, earlier versions silently use just one.
++   */
+   if (context_a)
+-    params[i++] = OSSL_PARAM_construct_octet_string (OSSL_KDF_PARAM_INFO,
+-                                                     (void *) (g_bytes_get_data (context_a, NULL)),
+-                                                     g_bytes_get_size (context_a));
+-
++    g_byte_array_append (context, g_bytes_get_data (context_a, NULL), g_bytes_get_size (context_a));
+   if (context_b)
++    g_byte_array_append (context, g_bytes_get_data (context_b, NULL), g_bytes_get_size (context_b));
++  if (context->len)
+     params[i++] = OSSL_PARAM_construct_octet_string (OSSL_KDF_PARAM_INFO,
+-                                                     (void *) (g_bytes_get_data (context_b, NULL)),
+-                                                     g_bytes_get_size (context_b));
++                                                     context->data, context->len);
+ 
+   params[i++] = OSSL_PARAM_construct_end ();
+ 
+@@ -334,7 +330,7 @@ fpi_sdcp_kdf (GBytes      *key,
+   kdf_ctx = EVP_KDF_CTX_new (kdf);
+ 
+   secret = g_malloc0 (length);
+-  if (!EVP_KDF_derive (kdf_ctx, secret, length, params))
++  if (EVP_KDF_derive (kdf_ctx, secret, length, params) <= 0)
+     {
+       g_propagate_error (error, fpi_device_error_new_msg (FP_DEVICE_ERROR_UNTRUSTED,
+                                                           "OpenSSL error during key derivation "
+@@ -432,12 +428,10 @@ fpi_sdcp_get_private_key (EVP_PKEY *pkey,
+   if (!EVP_PKEY_get_bn_param (pkey, OSSL_PKEY_PARAM_PRIV_KEY, &priv_bn))
+     goto out_error;
+ 
+-  priv_len = BN_num_bytes (priv_bn);
+-  if (priv_len != SDCP_PRIVATE_KEY_SIZE)
+-    goto out_error;
+-
++  /* Pad to full length: 1 in 256 keys starts with a zero byte */
++  priv_len = SDCP_PRIVATE_KEY_SIZE;
+   priv = g_malloc0 (priv_len);
+-  if (!BN_bn2bin (priv_bn, priv))
++  if (BN_bn2binpad (priv_bn, priv, priv_len) != priv_len)
+     goto out_error;
+ 
+   BN_clear_free (priv_bn);
+@@ -515,8 +509,8 @@ fpi_sdcp_get_private_pkey (GBytes  *private_key,
+   if (!EC_POINT_point2oct (group, public_key_point, POINT_CONVERSION_UNCOMPRESSED,
+                            public_key_buf, SDCP_PUBLIC_KEY_SIZE, NULL))
+     goto out_error;
+-  EC_POINT_free (public_key_point);
+-  EC_GROUP_free (group);
++  g_clear_pointer (&public_key_point, EC_POINT_free);
++  g_clear_pointer (&group, EC_GROUP_free);
+ 
+   /* set up parameters */
+ 
+@@ -534,9 +528,10 @@ fpi_sdcp_get_private_pkey (GBytes  *private_key,
+ 
+   /* import pkey from params */
+   ctx = EVP_PKEY_CTX_new_from_name (NULL, "EC", NULL);
+-  if (!EVP_PKEY_fromdata_init (ctx))
++  if (EVP_PKEY_fromdata_init (ctx) <= 0)
++    goto out_error;
++  if (EVP_PKEY_fromdata (ctx, &key, EVP_PKEY_KEYPAIR, params) <= 0)
+     goto out_error;
+-  EVP_PKEY_fromdata (ctx, &key, EVP_PKEY_KEYPAIR, params);
+ 
+   EVP_PKEY_CTX_free (ctx);
+   OSSL_PARAM_free (params);
+@@ -579,10 +574,10 @@ fpi_sdcp_get_public_pkey (GBytes  *public_key,
+   if (!ctx)
+     goto out_error;
+ 
+-  if (!EVP_PKEY_fromdata_init (ctx))
++  if (EVP_PKEY_fromdata_init (ctx) <= 0)
+     goto out_error;
+ 
+-  if (!EVP_PKEY_fromdata (ctx, &key, EVP_PKEY_PUBLIC_KEY, params))
++  if (EVP_PKEY_fromdata (ctx, &key, EVP_PKEY_PUBLIC_KEY, params) <= 0)
+     goto out_error;
+ 
+   EVP_PKEY_CTX_free (ctx);
+@@ -685,14 +680,14 @@ fpi_sdcp_key_agreement (GBytes  *host_private_key,
+ 
+   ctx = EVP_PKEY_CTX_new_from_pkey (NULL, host_pkey, NULL);
+ 
+-  if (!EVP_PKEY_derive_init (ctx))
++  if (EVP_PKEY_derive_init (ctx) <= 0)
+     goto out_error;
+ 
+-  if (!EVP_PKEY_derive_set_peer (ctx, device_pkey))
++  if (EVP_PKEY_derive_set_peer (ctx, device_pkey) <= 0)
+     goto out_error;
+ 
+   /* Get the size by passing NULL as the buffer */
+-  if (!EVP_PKEY_derive (ctx, NULL, &key_agreement_len))
++  if (EVP_PKEY_derive (ctx, NULL, &key_agreement_len) <= 0)
+     goto out_error;
+ 
+   if (key_agreement_len != SDCP_KEY_AGREEMENT_SIZE)
+@@ -700,7 +695,7 @@ fpi_sdcp_key_agreement (GBytes  *host_private_key,
+ 
+   /* Then get the derived shared secret using the fetched size */
+   key_agreement = g_malloc0 (key_agreement_len);
+-  if (!EVP_PKEY_derive (ctx, key_agreement, &key_agreement_len))
++  if (EVP_PKEY_derive (ctx, key_agreement, &key_agreement_len) <= 0)
+     goto out_error;
+ 
+   EVP_PKEY_CTX_free (ctx);
+@@ -775,16 +770,25 @@ fpi_sdcp_generate_random (GError **error)
+   return g_steal_pointer (&res);
+ }
+ 
+-gboolean
+-fpi_sdcp_verify_connect (GBytes       *host_private_key,
+-                         GBytes       *host_random,
+-                         GBytes       *device_random,
+-                         FpiSdcpClaim *claim,
+-                         GBytes       *mac,
+-                         gboolean      validate_certificate,
+-                         gboolean      verify_signatures,
+-                         GBytes      **application_secret,
+-                         GError      **error)
++/**
++ * fpi_sdcp_connect_mac:
++ * @host_private_key: The host private key
++ * @host_random: The host random
++ * @device_random: The device random
++ * @claim: The claim to authenticate
++ * @application_secret: (out): The secret shared with whoever owns the
++ *   private part of the firmware key in @claim
++ * @error: (out): #GError in case the return value is %NULL
++ *
++ * Returns: (transfer full): the MAC that is expected for @claim
++ **/
++GBytes *
++fpi_sdcp_connect_mac (GBytes       *host_private_key,
++                      GBytes       *host_random,
++                      GBytes       *device_random,
++                      FpiSdcpClaim *claim,
++                      GBytes      **application_secret,
++                      GError      **error)
+ {
+   g_autoptr(GBytes) claim_hash = NULL;
+   g_autoptr(GBytes) claim_mac = NULL;
+@@ -794,42 +798,25 @@ fpi_sdcp_verify_connect (GBytes       *host_private_key,
+   g_autoptr(GBytes) out_app_secret = NULL;
+   guint8 *app_secret_buf = NULL;
+ 
+-  const guint8 *cert_ptr;
+-  gsize cert_len = 0;
+-  X509 *cert = NULL;
+-  EVP_PKEY *cert_public_pkey = NULL;
+-  EVP_PKEY *device_public_pkey = NULL;
+-
+-  fp_dbg ("SDCP Verify ConnectResponse");
+-
+   /* SDCP Connect: 5.i. Perform key agreement */
+ 
+   key_agreement = fpi_sdcp_key_agreement (host_private_key, claim->firmware_public_key, error);
+-  if (*error)
+-    goto out_error;
+-
+-  fp_dbg ("key_agreement:");
+-  fp_dbg_hex_dump_gbytes (key_agreement);
++  if (!key_agreement)
++    return NULL;
+ 
+   /* SDCP Connect: 5.ii. Derive master secret */
+ 
+   master_secret = fpi_sdcp_kdf (key_agreement, "master secret", host_random, device_random,
+                                 SDCP_MASTER_SECRET_SIZE, error);
+-  if (*error)
+-    goto out_error;
+-
+-  fp_dbg ("master_secret:");
+-  fp_dbg_hex_dump_gbytes (master_secret);
++  if (!master_secret)
++    return NULL;
+ 
+   /* SDCP Connect: 5.iii. Derive MAC secret and symetric key */
+ 
+   application_keys = fpi_sdcp_kdf (master_secret, "application keys", NULL, NULL,
+                                    SDCP_APPLICATION_KEYS_SIZE, error);
+-  if (*error)
+-    goto out_error;
+-
+-  fp_dbg ("application_keys:");
+-  fp_dbg_hex_dump_gbytes (application_keys);
++  if (!application_keys)
++    return NULL;
+ 
+   /* slice first half of application_keys as application_secret */
+   g_assert (g_bytes_get_size (application_keys) >= SDCP_APPLICATION_SECRET_SIZE);
+@@ -840,26 +827,54 @@ fpi_sdcp_verify_connect (GBytes       *host_private_key,
+ 
+   out_app_secret = g_bytes_new_take (app_secret_buf, SDCP_APPLICATION_SECRET_SIZE);
+ 
+-  fp_dbg ("application_secret:");
+-  fp_dbg_hex_dump_gbytes (out_app_secret);
+-
+   /* SDCP Connect: 5.iv. Validate the MAC over H(claim) */
+ 
+   claim_hash = fpi_sdcp_hash_claim (claim, error);
+-  if (*error)
+-    goto out_error;
++  if (!claim_hash)
++    return NULL;
+ 
+   claim_mac = fpi_sdcp_mac (out_app_secret, "connect", claim_hash, NULL, error);
+-  if (*error)
+-    goto out_error;
++  if (!claim_mac)
++    return NULL;
++
++  *application_secret = g_steal_pointer (&out_app_secret);
++  return g_steal_pointer (&claim_mac);
++}
++
++gboolean
++fpi_sdcp_verify_connect (GBytes       *host_private_key,
++                         GBytes       *host_random,
++                         GBytes       *device_random,
++                         FpiSdcpClaim *claim,
++                         GBytes       *mac,
++                         gboolean      validate_certificate,
++                         gboolean      verify_signatures,
++                         GBytes      **application_secret,
++                         GError      **error)
++{
++  g_autoptr(GBytes) claim_mac = NULL;
++  g_autoptr(GBytes) out_app_secret = NULL;
++
++  const guint8 *cert_ptr;
++  gsize cert_len = 0;
++  X509 *cert = NULL;
++  EVP_PKEY *cert_public_pkey = NULL;
++  EVP_PKEY *device_public_pkey = NULL;
++
++  /* H(C001||h_f||pk_f): these are the bytes 0xc0 0x01, not a string */
++  static const guint8 device_signature_prefix[] = { 0xc0, 0x01 };
++
++  fp_dbg ("SDCP Verify ConnectResponse");
++
++  claim_mac = fpi_sdcp_connect_mac (host_private_key, host_random, device_random,
++                                    claim, &out_app_secret, error);
++  if (!claim_mac)
++    goto out;
+ 
+   fp_dbg ("Device MAC:");
+   fp_dbg_hex_dump_gbytes (mac);
+ 
+-  fp_dbg ("Host MAC:");
+-  fp_dbg_hex_dump_gbytes (claim_mac);
+-
+-  if (g_bytes_equal (mac, claim_mac))
++  if (fpi_sdcp_mac_equal (mac, claim_mac))
+     {
+       fp_dbg ("SDCP ConnectResponse claim validated successfully");
+     }
+@@ -921,21 +936,15 @@ fpi_sdcp_verify_connect (GBytes       *host_private_key,
+           fp_dbg_hex_dump_gbytes (claim->model_signature);
+ 
+           if (!fpi_sdcp_verify_signature (cert_public_pkey,
+-                                          NULL,
++                                          "model",
++                                          NULL, 0,
+                                           claim->device_public_key,
+                                           NULL,
+                                           claim->model_signature,
+                                           error))
+-            {
+-              g_propagate_error (error,
+-                                 fpi_device_error_new_msg (FP_DEVICE_ERROR_UNTRUSTED,
+-                                                           "SDCP model signature verification "
+-                                                           "failed"));
+-              goto out_error;
+-            }
++            goto out;
+ 
+           fp_dbg ("SDCP model signature verified successfully");
+-          EVP_PKEY_free (cert_public_pkey);
+ 
+           /* Verify(pk_d, H(C001||h_f||pk_f), s_d) */
+ 
+@@ -953,23 +962,17 @@ fpi_sdcp_verify_connect (GBytes       *host_private_key,
+             goto out_error;
+ 
+           if (!fpi_sdcp_verify_signature (device_public_pkey,
+-                                          "C001",
++                                          "device",
++                                          device_signature_prefix,
++                                          sizeof (device_signature_prefix),
+                                           claim->firmware_hash,
+                                           claim->firmware_public_key,
+-                                          claim->model_signature,
++                                          claim->device_signature,
+                                           error))
+-            {
+-              g_propagate_error (error,
+-                                 fpi_device_error_new_msg (FP_DEVICE_ERROR_UNTRUSTED,
+-                                                           "SDCP device signature verification "
+-                                                           "failed"));
+-              goto out_error;
+-            }
++            goto out;
+ 
+           fp_dbg ("SDCP device signature verified successfully");
+-          EVP_PKEY_free (device_public_pkey);
+         }
+-      X509_free (cert);
+     }
+ 
+   /* output application_secret */
+@@ -979,13 +982,15 @@ fpi_sdcp_verify_connect (GBytes       *host_private_key,
+ 
+   *application_secret = g_steal_pointer (&out_app_secret);
+ 
++  EVP_PKEY_free (device_public_pkey);
++  EVP_PKEY_free (cert_public_pkey);
++  X509_free (cert);
++
+   return TRUE;
+ 
+ out_error:
+   print_openssl_errors ();
+ out:
+-  if (!out_app_secret)
+-    g_clear_pointer (&app_secret_buf, g_free);
+   g_clear_pointer (&device_public_pkey, EVP_PKEY_free);
+   g_clear_pointer (&cert_public_pkey, EVP_PKEY_free);
+   g_clear_pointer (&cert, X509_free);
+@@ -1009,10 +1014,7 @@ fpi_sdcp_verify_reconnect (GBytes  *application_secret,
+   fp_dbg ("Device MAC:");
+   fp_dbg_hex_dump_gbytes (mac);
+ 
+-  fp_dbg ("Host MAC:");
+-  fp_dbg_hex_dump_gbytes (host_mac);
+-
+-  if (g_bytes_equal (mac, host_mac))
++  if (fpi_sdcp_mac_equal (mac, host_mac))
+     {
+       fp_dbg ("SDCP ReconnectResponse verified successfully");
+       return TRUE;
+@@ -1044,10 +1046,7 @@ fpi_sdcp_verify_identify (GBytes  *application_secret,
+   fp_dbg ("Device MAC:");
+   fp_dbg_hex_dump_gbytes (mac);
+ 
+-  fp_dbg ("Host MAC:");
+-  fp_dbg_hex_dump_gbytes (host_mac);
+-
+-  if (g_bytes_equal (mac, host_mac))
++  if (fpi_sdcp_mac_equal (mac, host_mac))
+     {
+       fp_dbg ("SDCP AuthorizedIdentity verified successfully");
+       return TRUE;
+diff --git a/libfprint/fpi-sdcp.h b/libfprint/fpi-sdcp.h
+index a32dc05e..6fbe58cc 100644
+--- a/libfprint/fpi-sdcp.h
++++ b/libfprint/fpi-sdcp.h
+@@ -71,6 +71,13 @@ GBytes *fpi_sdcp_generate_random (GError **error);
+  * Returns: %TRUE if the @application_secret was successfully derived and the
+  * ConnectResponse has been successfully verified
+  **/
++GBytes *fpi_sdcp_connect_mac (GBytes       *host_private_key,
++                              GBytes       *host_random,
++                              GBytes       *device_random,
++                              FpiSdcpClaim *claim,
++                              GBytes      **application_secret,
++                              GError      **error);
++
+ gboolean fpi_sdcp_verify_connect (GBytes       *host_private_key,
+                                   GBytes       *host_random,
+                                   GBytes       *device_random,
+diff --git a/tests/test-fpi-sdcp.c b/tests/test-fpi-sdcp.c
+index ffb1e1a7..517d912b 100644
+--- a/tests/test-fpi-sdcp.c
++++ b/tests/test-fpi-sdcp.c
+@@ -54,6 +54,46 @@ g_bytes_from_hex (const gchar *hex)
+   return g_steal_pointer (&res);
+ }
+ 
++/*
++ * The ConnectResponse of a real sensor (1c7a:0582), from tests/egismoc. Unlike the
++ * claim of virtual-sdcp, all signatures in here are valid. The model certificate
++ * and the keys of the host are the same.
++ */
++static const gchar recorded_device_random_hex[] =
++  "94664b6cbadf29dc9f3c53735317fa0452f360cf714214853bb6dc615676dcc4";
++static const gchar recorded_device_public_key_hex[] =
++  "04273786e2e1f86c98e18c3852ba657165dd010c08f9449f6eff80a73c9ed529"
++  "51ae3c3431262c8d8c112ccc8c83013192d7048e5cbcee7196a9bb61010076c7"
++  "8c";
++static const gchar recorded_firmware_public_key_hex[] =
++  "042091ca543b5eb8d2625b1c6ba37003aa6d5a7934ece4e8a40fc6f87447b3d2"
++  "ead7a82497bcad096241d19925d4c40eedb92f9870304f9a084171b772013849"
++  "6c";
++static const gchar recorded_firmware_hash_hex[] =
++  "f0bf9d5c682fec60a427f8446228a0783534b5444396b0b0d124871ca8b05d44";
++static const gchar recorded_model_signature_hex[] =
++  "0c9baa08cec843f013f5161506b91ca77bb8e8cb8991d7b3a32856e49ccb1821"
++  "0a878389274e7560576c209615deb8e46aa72597248d7d0edd9f891eb52e99ab";
++static const gchar recorded_device_signature_hex[] =
++  "1ac570a7fbd9eb833cc6f0c04d3fd4a4669c1b033343f5461e7376b2b2ef6293"
++  "54d8743c14353e155097da664090dcac61db2e3dbde2fc54a573159894949cf4";
++static const gchar recorded_connect_mac_hex[] =
++  "8408042263d3974085b5fa41b4ade3d45aa33fc627204b81b1f56751ccd521bc";
++
++static FpiSdcpClaim *
++get_recorded_sdcp_claim (void)
++{
++  FpiSdcpClaim *claim = g_new0 (FpiSdcpClaim, 1);
++
++  claim->model_certificate = g_bytes_from_hex (model_certificate_hex);
++  claim->device_public_key = g_bytes_from_hex (recorded_device_public_key_hex);
++  claim->firmware_public_key = g_bytes_from_hex (recorded_firmware_public_key_hex);
++  claim->firmware_hash = g_bytes_from_hex (recorded_firmware_hash_hex);
++  claim->model_signature = g_bytes_from_hex (recorded_model_signature_hex);
++  claim->device_signature = g_bytes_from_hex (recorded_device_signature_hex);
++  return claim;
++}
++
+ static FpiSdcpClaim *
+ get_fake_sdcp_claim (void)
+ {
+@@ -136,7 +176,7 @@ test_verify_connect (void)
+                                           claim,
+                                           connect_mac,
+                                           TRUE,
+-                                          TRUE,
++                                          FALSE, /* they are not valid */
+                                           &application_secret,
+                                           &error));
+ 
+@@ -154,6 +194,141 @@ test_verify_connect (void)
+   fpi_sdcp_claim_free (claim);
+ }
+ 
++static gboolean
++verify_recorded_claim (FpiSdcpClaim *claim,
++                       GBytes       *mac,
++                       GError      **error)
++{
++  g_autoptr(GBytes) host_private_key = g_bytes_from_hex (host_private_key_hex);
++  g_autoptr(GBytes) host_random = g_bytes_from_hex (host_random_hex);
++  g_autoptr(GBytes) device_random = g_bytes_from_hex (recorded_device_random_hex);
++  g_autoptr(GBytes) secret = NULL;
++  g_autoptr(GBytes) computed_mac = NULL;
++  gboolean res;
++
++  /*
++   * Without a MAC act as an impostor who follows the protocol: they know the
++   * secret and so can authenticate any claim, but they can not sign it.
++   */
++  if (!mac)
++    {
++      mac = computed_mac = fpi_sdcp_connect_mac (host_private_key, host_random, device_random,
++                                                 claim, &secret, error);
++      if (!mac)
++        return FALSE;
++      g_clear_pointer (&secret, g_bytes_unref);
++    }
++
++  res = fpi_sdcp_verify_connect (host_private_key, host_random, device_random,
++                                 claim, mac, TRUE, TRUE, &secret, error);
++  g_assert (res == (secret != NULL));
++  return res;
++}
++
++static void
++flip_bit (GBytes **bytes, gsize pos)
++{
++  gsize len;
++  guint8 *data = g_bytes_unref_to_data (g_steal_pointer (bytes), &len);
++
++  g_assert (pos < len);
++  data[pos] ^= 1;
++  *bytes = g_bytes_new_take (data, len);
++}
++
++static void
++test_verify_connect_recorded (void)
++{
++  g_autoptr(GError) error = NULL;
++  g_autoptr(GBytes) mac = g_bytes_from_hex (recorded_connect_mac_hex);
++  FpiSdcpClaim *claim = get_recorded_sdcp_claim ();
++
++  g_assert_true (verify_recorded_claim (claim, mac, &error));
++  g_assert_no_error (error);
++  g_assert_true (verify_recorded_claim (claim, NULL, &error));
++  g_assert_no_error (error);
++
++  fpi_sdcp_claim_free (claim);
++}
++
++/* Each single byte of the claim has to matter, even to those who know the secret */
++static void
++test_verify_connect_forged (void)
++{
++  const gsize fields[] = {
++    G_STRUCT_OFFSET (FpiSdcpClaim, model_certificate),
++    G_STRUCT_OFFSET (FpiSdcpClaim, device_public_key),
++    G_STRUCT_OFFSET (FpiSdcpClaim, firmware_public_key),
++    G_STRUCT_OFFSET (FpiSdcpClaim, firmware_hash),
++    G_STRUCT_OFFSET (FpiSdcpClaim, model_signature),
++    G_STRUCT_OFFSET (FpiSdcpClaim, device_signature),
++  };
++
++  for (gsize i = 0; i < G_N_ELEMENTS (fields); i++)
++    {
++      gsize len = G_MAXSIZE;
++
++      for (gsize pos = 0; pos < len; pos++)
++        {
++          g_autoptr(GError) error = NULL;
++          FpiSdcpClaim *claim = get_recorded_sdcp_claim ();
++          GBytes **field = G_STRUCT_MEMBER_P (claim, fields[i]);
++
++          len = g_bytes_get_size (*field);
++          flip_bit (field, pos);
++          g_assert_false (verify_recorded_claim (claim, NULL, &error));
++          g_assert_nonnull (error);
++          fpi_sdcp_claim_free (claim);
++        }
++    }
++}
++
++/* An impostor with a valid key of their own, i.e. any computer */
++static void
++test_verify_connect_impostor (void)
++{
++  g_autoptr(GError) error = NULL;
++  FpiSdcpClaim *claim = get_recorded_sdcp_claim ();
++
++  g_bytes_unref (claim->firmware_public_key);
++  claim->firmware_public_key = g_bytes_from_hex (host_public_key_hex);
++  g_assert_false (verify_recorded_claim (claim, NULL, &error));
++  g_assert_error (error, FP_DEVICE_ERROR, FP_DEVICE_ERROR_UNTRUSTED);
++  g_assert_nonnull (strstr (error->message, "device signature"));
++  g_clear_error (&error);
++
++  /* .. who also replaces the device key to be able to sign */
++  g_bytes_unref (claim->device_public_key);
++  claim->device_public_key = g_bytes_from_hex (host_public_key_hex);
++  g_assert_false (verify_recorded_claim (claim, NULL, &error));
++  g_assert_error (error, FP_DEVICE_ERROR, FP_DEVICE_ERROR_UNTRUSTED);
++  g_assert_nonnull (strstr (error->message, "model signature"));
++
++  fpi_sdcp_claim_free (claim);
++}
++
++static void
++test_verify_identify_forged (void)
++{
++  for (gsize i = 0; i < 4 * 32; i++)
++    {
++      g_autoptr(GError) error = NULL;
++      GBytes *part[] = {
++        g_bytes_from_hex (application_secret_hex),
++        g_bytes_from_hex (identify_nonce_hex),
++        g_bytes_from_hex (enrollment_id_hex),
++        g_bytes_from_hex (identify_mac_hex),
++      };
++
++      flip_bit (&part[i / 32], i % 32);
++      g_assert_false (fpi_sdcp_verify_identify (part[0], part[1], part[2], part[3], &error));
++      g_assert_error (error, FP_DEVICE_ERROR, FP_DEVICE_ERROR_UNTRUSTED);
++
++      for (gsize j = 0; j < G_N_ELEMENTS (part); j++)
++        g_bytes_unref (part[j]);
++    }
++}
++
+ static void
+ test_generate_random (void)
+ {
+@@ -202,6 +377,10 @@ main (int argc, char *argv[])
+   g_test_add_func ("/sdcp/generate_host_key", test_generate_host_key);
+   g_test_add_func ("/sdcp/generate_random", test_generate_random);
+   g_test_add_func ("/sdcp/verify_connect", test_verify_connect);
++  g_test_add_func ("/sdcp/verify_connect/recorded", test_verify_connect_recorded);
++  g_test_add_func ("/sdcp/verify_connect/forged", test_verify_connect_forged);
++  g_test_add_func ("/sdcp/verify_connect/impostor", test_verify_connect_impostor);
++  g_test_add_func ("/sdcp/verify_identify/forged", test_verify_identify_forged);
+   g_test_add_func ("/sdcp/verify_reconnect", test_verify_reconnect);
+   g_test_add_func ("/sdcp/verify_identify", test_verify_identify);
+   g_test_add_func ("/sdcp/generate_enrollment_id", test_generate_enrollment_id);
+-- 
+2.43.0
+

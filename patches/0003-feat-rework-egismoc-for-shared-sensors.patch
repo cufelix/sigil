@@ -1,0 +1,2103 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: cufelix <cufelix@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 03:29:43 +0100
+Subject: [PATCH] feat: rework egismoc for shared sensors
+
+Move all parsing into egismoc-proto.h where it can be model checked, open a new SDCP session for each action, bind prints to the sensor that enrolled them, leave prints of other operating systems alone and use them if they match, and report errors through a single path.
+
+Claude-Session: https://claude.ai/code/session_016qAn6XTUJVra7WJufpRUkG
+---
+ libfprint/drivers/egismoc/egismoc-proto.h |  333 +++++++
+ libfprint/drivers/egismoc/egismoc.c       | 1015 ++++++++-------------
+ libfprint/drivers/egismoc/egismoc.h       |  102 +--
+ tests/egismoc/custom.pcapng               |  Bin 88960 -> 115928 bytes
+ tests/egismoc/custom.py                   |   25 +-
+ tests/meson.build                         |    3 +
+ 6 files changed, 748 insertions(+), 730 deletions(-)
+ create mode 100644 libfprint/drivers/egismoc/egismoc-proto.h
+
+diff --git a/libfprint/drivers/egismoc/egismoc-proto.h b/libfprint/drivers/egismoc/egismoc-proto.h
+new file mode 100644
+index 00000000..0264d4e5
+--- /dev/null
++++ b/libfprint/drivers/egismoc/egismoc-proto.h
+@@ -0,0 +1,333 @@
++/*
++ * Wire format of Egis Technology (LighTuning) Match-On-Chip sensors
++ *
++ * Every byte the sensor sends is untrusted input to a daemon that runs as root.
++ * All of the parsing and all of the length arithmetic therefore lives in this
++ * file, which uses nothing but freestanding C, so that a model checker can
++ * reason about the very code which ships in the driver.
++ *
++ * Protocol knowledge derived from the egismoc driver,
++ * copyright (C) 2023-2025 Joshua Grisham <josh@joshuagrisham.com>
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
++ */
++
++#pragma once
++
++#include <stdbool.h>
++#include <stddef.h>
++#include <stdint.h>
++
++/*
++ * Frame, both directions (all integers big endian):
++ *
++ *   0        8      10       14                 14+n
++ *   | magic  | check | n      | payload          |
++ *
++ * "check" makes the sum of all 16-bit words a multiple of 0xffff. The payload
++ * of a response always ends in a 2 byte ISO 7816 style status word.
++ */
++#define EGIS_MAX_FRAME 4096
++#define EGIS_HEADER 14
++#define EGIS_CHECK_AT 8
++#define EGIS_LENGTH_AT 10
++#define EGIS_STATUS_SIZE 2
++
++#define EGIS_ID_SIZE 32
++#define EGIS_MAC_SIZE 32
++#define EGIS_NONCE_SIZE 32
++#define EGIS_RANDOM_SIZE 32
++#define EGIS_HASH_SIZE 32
++#define EGIS_KEY_SIZE 65
++#define EGIS_SIGNATURE_SIZE 64
++
++/* Capacity of the sensors */
++#define EGIS_MAX_IDS 10
++
++#define EGIS_STATUS_OK 0x9000
++#define EGIS_STATUS_NO_MATCH 0x9004
++#define EGIS_STATUS_OFF_CENTER 0x6491
++#define EGIS_STATUS_EMPTY 0x65fe
++
++static inline uint32_t
++egis_get_be16 (const uint8_t *p)
++{
++  return (uint32_t) p[0] << 8 | p[1];
++}
++
++static inline void
++egis_put_be16 (uint8_t *p, uint32_t v)
++{
++  p[0] = (uint8_t) (v >> 8);
++  p[1] = (uint8_t) (v & 0xff);
++}
++
++/* Sum of all 16-bit words modulo 0xffff; an odd trailing byte is padded with 0 */
++static inline uint32_t
++egis_sum (const uint8_t *buf, size_t len)
++{
++  uint32_t sum = 0;
++
++  /* cannot overflow: at most 2048 words of at most 0xffff each */
++  for (size_t i = 0; i < len; i += 2)
++    sum += (uint32_t) buf[i] << 8 | (i + 1 < len ? buf[i + 1] : 0);
++
++  return sum % 0xffff;
++}
++
++/* Fill in header and check bytes of a frame with its payload already in place */
++static inline void
++egis_seal (uint8_t *frame, size_t payload_len)
++{
++  static const uint8_t magic[EGIS_CHECK_AT] = { 'E', 'G', 'I', 'S', 0, 0, 0, 1 };
++
++  for (size_t i = 0; i < sizeof (magic); i++)
++    frame[i] = magic[i];
++  egis_put_be16 (frame + EGIS_CHECK_AT, 0);
++  egis_put_be16 (frame + EGIS_LENGTH_AT, 0);
++  egis_put_be16 (frame + EGIS_LENGTH_AT + 2, (uint32_t) payload_len);
++  egis_put_be16 (frame + EGIS_CHECK_AT,
++                 0xffff - egis_sum (frame, EGIS_HEADER + payload_len));
++}
++
++/* Everything about a response except for its check bytes */
++static inline bool
++egis_response_shape_ok (const uint8_t *buf, size_t len)
++{
++  static const uint8_t magic[EGIS_CHECK_AT] = { 'S', 'I', 'G', 'E', 0, 0, 0, 1 };
++
++  if (len < EGIS_HEADER + EGIS_STATUS_SIZE || len > EGIS_MAX_FRAME)
++    return false;
++
++  for (size_t i = 0; i < sizeof (magic); i++)
++    if (buf[i] != magic[i])
++      return false;
++
++  return egis_get_be16 (buf + EGIS_LENGTH_AT) == 0 &&
++         egis_get_be16 (buf + EGIS_LENGTH_AT + 2) == len - EGIS_HEADER;
++}
++
++/*
++ * The one gate each response passes before anything looks at it. All functions
++ * below require that it returned true.
++ */
++static inline bool
++egis_response_ok (const uint8_t *buf, size_t len)
++{
++  return egis_response_shape_ok (buf, len) && egis_sum (buf, len) == 0;
++}
++
++static inline uint32_t
++egis_status (const uint8_t *buf, size_t len)
++{
++  return egis_get_be16 (buf + len - EGIS_STATUS_SIZE);
++}
++
++/* The finger was not placed well enough, another touch may help */
++static inline bool
++egis_status_is_retry (uint32_t status)
++{
++  return status >> 8 == 0x64;
++}
++
++/* Interrupt endpoint: finger is present if the event is "SIGE" .. 90 00 90 00 */
++static inline bool
++egis_finger_present (const uint8_t *buf, size_t len)
++{
++  return len >= 8 &&
++         buf[0] == 'S' && buf[1] == 'I' && buf[2] == 'G' && buf[3] == 'E' &&
++         egis_get_be16 (buf + len - 4) == EGIS_STATUS_OK &&
++         egis_get_be16 (buf + len - 2) == EGIS_STATUS_OK;
++}
++
++/*
++ * SDCP ConnectResponse, as offsets into the frame:
++ *   type(1) r_d(32) cert_len(2) cert_m pk_d(65) pk_f(65) h_f(32) s_m(64)
++ *   s_d(64) m(32) status(2)
++ */
++typedef struct
++{
++  size_t random;
++  size_t cert;
++  size_t cert_len;
++  size_t device_key;
++  size_t firmware_key;
++  size_t firmware_hash;
++  size_t model_signature;
++  size_t device_signature;
++  size_t mac;
++} EgisConnect;
++
++static inline bool
++egis_parse_connect (const uint8_t *buf, size_t len, EgisConnect *out)
++{
++  const size_t before_cert = EGIS_HEADER + 1 + EGIS_RANDOM_SIZE + 2;
++  const size_t after_cert = 2 * EGIS_KEY_SIZE + EGIS_HASH_SIZE +
++                            2 * EGIS_SIGNATURE_SIZE + EGIS_MAC_SIZE +
++                            EGIS_STATUS_SIZE;
++
++  if (len <= before_cert + after_cert || egis_status (buf, len) != EGIS_STATUS_OK)
++    return false;
++
++  out->random = EGIS_HEADER + 1;
++  out->cert = before_cert;
++  out->cert_len = egis_get_be16 (buf + before_cert - 2);
++
++  /* the parts have to tile the frame exactly, with no byte left unexplained */
++  if (out->cert_len != len - before_cert - after_cert)
++    return false;
++
++  out->device_key = out->cert + out->cert_len;
++  out->firmware_key = out->device_key + EGIS_KEY_SIZE;
++  out->firmware_hash = out->firmware_key + EGIS_KEY_SIZE;
++  out->model_signature = out->firmware_hash + EGIS_HASH_SIZE;
++  out->device_signature = out->model_signature + EGIS_SIGNATURE_SIZE;
++  out->mac = out->device_signature + EGIS_SIGNATURE_SIZE;
++  return true;
++}
++
++/*
++ * SDCP AuthorizedIdentity. The specification has (id, m), these devices send
++ * (m, id). 05a1 and 05a5 append further bytes, which are ignored.
++ */
++static inline bool
++egis_parse_identity (const uint8_t *buf, size_t len, size_t *mac, size_t *id)
++{
++  if (len < EGIS_HEADER + EGIS_MAC_SIZE + EGIS_ID_SIZE + EGIS_STATUS_SIZE ||
++      egis_status (buf, len) != EGIS_STATUS_OK)
++    return false;
++
++  *mac = EGIS_HEADER;
++  *id = EGIS_HEADER + EGIS_MAC_SIZE;
++  return true;
++}
++
++/* SDCP EnrollmentNonce */
++static inline bool
++egis_parse_nonce (const uint8_t *buf, size_t len, size_t *nonce)
++{
++  if (len < EGIS_HEADER + EGIS_NONCE_SIZE + EGIS_STATUS_SIZE ||
++      egis_status (buf, len) != EGIS_STATUS_OK)
++    return false;
++
++  *nonce = EGIS_HEADER;
++  return true;
++}
++
++/*
++ * List of enrollment IDs; ID number i is at EGIS_HEADER + i * EGIS_ID_SIZE.
++ *
++ * An error must never look like an empty list: fprintd forgets each print that
++ * the list does not contain.
++ */
++static inline bool
++egis_parse_list (const uint8_t *buf, size_t len, size_t *n_ids)
++{
++  const size_t body = len - EGIS_HEADER - EGIS_STATUS_SIZE;
++
++  *n_ids = 0;
++  if (egis_status (buf, len) == EGIS_STATUS_EMPTY)
++    return body == 0;
++  if (egis_status (buf, len) != EGIS_STATUS_OK || body % EGIS_ID_SIZE != 0 ||
++      body / EGIS_ID_SIZE > EGIS_MAX_IDS)
++    return false;
++
++  *n_ids = body / EGIS_ID_SIZE;
++  return true;
++}
++
++/*
++ * Commands which carry a list of IDs. Both return the size of the payload, for
++ * which the caller provides room: EGIS_CHECK_SIZE() or EGIS_DELETE_SIZE() bytes.
++ */
++#define EGIS_CHECK_SIZE(n) (7 + EGIS_NONCE_SIZE + (n) * EGIS_ID_SIZE + 2)
++#define EGIS_DELETE_SIZE(n) (7 + (n) * EGIS_ID_SIZE)
++
++static inline void
++egis_put_ids (uint8_t *out, const uint8_t *ids, size_t n_ids)
++{
++  for (size_t i = 0; i < n_ids * EGIS_ID_SIZE; i++)
++    out[i] = ids[i];
++}
++
++/* Compare the finger on the sensor to all stored templates */
++static inline size_t
++egis_build_check (uint8_t *out, const uint8_t *ids, size_t n_ids, bool type2)
++{
++  out[0] = 0x50;
++  out[1] = 0x17;
++  out[2] = 0x03;
++  out[3] = type2 ? 0x80 : 0x00;
++  out[4] = 0x00;
++  egis_put_be16 (out + 5, (uint32_t) ((n_ids + 1) * EGIS_ID_SIZE));
++
++  /*
++   * SDCP Identify nonce. The firmware expects zeros, so it can not provide
++   * freshness; that is why the driver opens a new SDCP session for each action.
++   */
++  for (size_t i = 0; i < EGIS_NONCE_SIZE; i++)
++    out[7 + i] = 0;
++
++  egis_put_ids (out + 7 + EGIS_NONCE_SIZE, ids, n_ids);
++  out[EGIS_CHECK_SIZE (n_ids) - 2] = 0x00;
++  out[EGIS_CHECK_SIZE (n_ids) - 1] = 0x40;
++  return EGIS_CHECK_SIZE (n_ids);
++}
++
++static inline size_t
++egis_build_delete (uint8_t *out, const uint8_t *ids, size_t n_ids)
++{
++  out[0] = 0x50;
++  out[1] = 0x18;
++  out[2] = 0x04;
++  out[3] = 0x00;
++  out[4] = 0x00;
++  egis_put_be16 (out + 5, (uint32_t) (n_ids * EGIS_ID_SIZE));
++  egis_put_ids (out + 7, ids, n_ids);
++  return EGIS_DELETE_SIZE (n_ids);
++}
++
++/*
++ * Who created a template decides who may delete it. The sensor is shared with
++ * other operating systems, whose templates must survive whatever we do.
++ */
++typedef enum {
++  EGIS_OWNER_UNKNOWN,           /* merely seen on the sensor */
++  EGIS_OWNER_SHARED,            /* enrolled elsewhere, also used by us */
++  EGIS_OWNER_HOST,              /* enrolled by this driver */
++} EgisOwner;
++
++typedef enum {
++  EGIS_DELETE_REFUSE,
++  EGIS_DELETE_FORGET,           /* succeed without telling the sensor */
++  EGIS_DELETE_ERASE,
++} EgisDelete;
++
++static inline EgisDelete
++egis_delete_policy (EgisOwner owner)
++{
++  switch (owner)
++    {
++    case EGIS_OWNER_HOST:
++      return EGIS_DELETE_ERASE;
++
++    case EGIS_OWNER_SHARED:
++      return EGIS_DELETE_FORGET;
++
++    case EGIS_OWNER_UNKNOWN:
++    default:
++      return EGIS_DELETE_REFUSE;
++    }
++}
+diff --git a/libfprint/drivers/egismoc/egismoc.c b/libfprint/drivers/egismoc/egismoc.c
+index 736730da..14eff12e 100644
+--- a/libfprint/drivers/egismoc/egismoc.c
++++ b/libfprint/drivers/egismoc/egismoc.c
+@@ -31,6 +31,7 @@
+ #include "fpi-byte-writer.h"
+ 
+ #include "egismoc.h"
++#include "egismoc-proto.h"
+ 
+ struct _FpiDeviceEgisMoc
+ {
+@@ -38,15 +39,18 @@ struct _FpiDeviceEgisMoc
+   FpiSsm         *task_ssm;
+   FpiSsm         *cmd_ssm;
+   FpiUsbTransfer *cmd_transfer;
+-  GPtrArray      *enrolled_ids;
++  GByteArray     *enrolled_ids; /* n * EGIS_ID_SIZE bytes */
+   GBytes         *enrollment_nonce;
+   gint            max_enroll_stages;
+   FpiSsm         *wait_finger_ssm;
+-  gint64          wait_finger_start;
+   GCancellable   *interrupt_cancellable;
+-  gboolean        dev_init_done;
++  gchar          *sensor_id; /* hash of the public key of the connected sensor */
++  gboolean        committing;
+ };
+ 
++/* The Identify nonce is always zero on these devices, see egis_build_check() */
++static const guint8 identify_nonce[EGIS_NONCE_SIZE] = { 0 };
++
+ G_DEFINE_TYPE (FpiDeviceEgisMoc, fpi_device_egismoc, FP_TYPE_SDCP_DEVICE);
+ 
+ static const FpIdEntry egismoc_id_table[] = {
+@@ -81,38 +85,17 @@ typedef struct egismoc_identify_print
+ {
+   GBytes *id;
+   GBytes *mac;
+-  GError *error;
++  gboolean retry;
+ } IdentifyPrint;
+ 
+-static gboolean
+-egismoc_validate_response_prefix (const guchar *buffer_in,
+-                                  const gsize   buffer_in_len,
+-                                  const guchar *valid_prefix,
+-                                  const gsize   valid_prefix_len)
++static void
++identify_print_free (IdentifyPrint *identify_print)
+ {
+-  const gboolean result = memcmp (buffer_in +
+-                                  (egismoc_read_prefix_len +
+-                                   EGISMOC_CHECK_BYTES_LENGTH),
+-                                  valid_prefix,
+-                                  valid_prefix_len) == 0;
+-
+-  fp_dbg ("Response prefix valid: %s", result ? "yes" : "NO");
+-  return result;
++  g_clear_pointer (&identify_print->id, g_bytes_unref);
++  g_clear_pointer (&identify_print->mac, g_bytes_unref);
++  g_free (identify_print);
+ }
+ 
+-static gboolean
+-egismoc_validate_response_suffix (const guchar *buffer_in,
+-                                  const gsize   buffer_in_len,
+-                                  const guchar *valid_suffix,
+-                                  const gsize   valid_suffix_len)
+-{
+-  const gboolean result = memcmp (buffer_in + (buffer_in_len - valid_suffix_len),
+-                                  valid_suffix,
+-                                  valid_suffix_len) == 0;
+-
+-  fp_dbg ("Response suffix valid: %s", result ? "yes" : "NO");
+-  return result;
+-}
+ 
+ static void
+ egismoc_task_ssm_done (FpiSsm   *ssm,
+@@ -125,8 +108,9 @@ egismoc_task_ssm_done (FpiSsm   *ssm,
+   /* task_ssm is going to be freed by completion of SSM */
+   g_assert (!self->task_ssm || self->task_ssm == ssm);
+   self->task_ssm = NULL;
++  self->committing = FALSE;
+ 
+-  g_clear_pointer (&self->enrolled_ids, g_ptr_array_unref);
++  g_clear_pointer (&self->enrolled_ids, g_byte_array_unref);
+ 
+   if (error)
+     fpi_device_action_error (device, error);
+@@ -147,6 +131,91 @@ egismoc_task_ssm_next_state_cb (FpDevice *device,
+     fpi_ssm_next_state (self->task_ssm);
+ }
+ 
++static EgisOwner
++egismoc_get_owner (FpPrint *print)
++{
++  const gchar *description = fp_print_get_description (print);
++
++  if (description && g_str_has_prefix (description, EGISMOC_OWNER_HOST))
++    return EGIS_OWNER_HOST;
++  if (description && g_str_has_prefix (description, EGISMOC_OWNER_SHARED))
++    return EGIS_OWNER_SHARED;
++  return EGIS_OWNER_UNKNOWN;
++}
++
++static void
++egismoc_mark_print (FpiDeviceEgisMoc *self,
++                    FpPrint          *print,
++                    const gchar      *owner)
++{
++  g_autofree gchar *description = g_strconcat (owner, self->sensor_id, NULL);
++
++  fp_print_set_description (print, description);
++}
++
++/*
++ * SDCP proves that some genuine sensor has matched @id. The ID is no secret though,
++ * so somebody could try to store it in a genuine sensor of their own, together with
++ * their own finger. Hence only accept the very sensor that enrolled the print.
++ */
++static gboolean
++egismoc_is_foreign_sensor (FpiDeviceEgisMoc *self,
++                           FpPrint          *print,
++                           GBytes           *id)
++{
++  g_autoptr(GBytes) print_id = NULL;
++  const gchar *description = fp_print_get_description (print);
++
++  fpi_sdcp_device_get_print_id (print, &print_id);
++  if (!print_id || !g_bytes_equal (print_id, id))
++    return FALSE;
++
++  return egismoc_get_owner (print) == EGIS_OWNER_UNKNOWN ||
++         g_strcmp0 (strrchr (description, ':') + 1, self->sensor_id) != 0;
++}
++
++static gboolean
++egismoc_id_is_from_foreign_sensor (FpDevice *device,
++                                   GBytes   *id)
++{
++  FpiDeviceEgisMoc *self = FPI_DEVICE_EGISMOC (device);
++  FpPrint *print = NULL;
++  GPtrArray *gallery = NULL;
++
++  if (fpi_device_get_current_action (device) == FPI_DEVICE_ACTION_VERIFY)
++    {
++      fpi_device_get_verify_data (device, &print);
++      return egismoc_is_foreign_sensor (self, print, id);
++    }
++
++  fpi_device_get_identify_data (device, &gallery);
++  for (guint i = 0; i < gallery->len; i++)
++    if (egismoc_is_foreign_sensor (self, g_ptr_array_index (gallery, i), id))
++      return TRUE;
++
++  return FALSE;
++}
++
++static gboolean
++egismoc_is_cancelled (FpDevice *device,
++                      GError  **error)
++{
++  FpiDeviceEgisMoc *self = FPI_DEVICE_EGISMOC (device);
++  FpiDeviceAction action = fpi_device_get_current_action (device);
++
++  /* Once the sensor stores a print we have to keep it, or nobody could erase it.
++   * Actions other than these complete in no time. */
++  if (self->committing)
++    return FALSE;
++  if (action != FPI_DEVICE_ACTION_ENROLL &&
++      action != FPI_DEVICE_ACTION_VERIFY &&
++      action != FPI_DEVICE_ACTION_IDENTIFY)
++    return FALSE;
++
++  return g_cancellable_set_error_if_cancelled (fpi_device_get_cancellable (device), error) ||
++         g_cancellable_set_error_if_cancelled (self->interrupt_cancellable, error);
++}
++
+ static void
+ egismoc_cmd_receive_cb (FpiUsbTransfer *transfer,
+                         FpDevice       *device,
+@@ -165,10 +234,22 @@ egismoc_cmd_receive_cb (FpiUsbTransfer *transfer,
+       fpi_ssm_mark_failed (transfer->ssm, error);
+       return;
+     }
+-  if (data == NULL || transfer->actual_length < egismoc_read_prefix_len)
++  if (data == NULL || !egis_response_ok (transfer->buffer, transfer->actual_length))
+     {
+       fpi_ssm_mark_failed (transfer->ssm,
+-                           fpi_device_error_new (FP_DEVICE_ERROR_GENERAL));
++                           fpi_device_error_new_msg (FP_DEVICE_ERROR_PROTO,
++                                                     "Malformed response from device"));
++      return;
++    }
++
++  /*
++   * Commands take a few milliseconds, so they are not interrupted: a response
++   * that was left unread would be mistaken for the one to the next command.
++   * Cancellation takes effect in between of them instead.
++   */
++  if (egismoc_is_cancelled (device, &error))
++    {
++      fpi_ssm_mark_failed (transfer->ssm, error);
+       return;
+     }
+ 
+@@ -202,7 +283,7 @@ egismoc_cmd_run_state (FpiSsm   *ssm,
+           self->cmd_transfer->ssm = ssm;
+           fpi_usb_transfer_submit (g_steal_pointer (&self->cmd_transfer),
+                                    EGISMOC_USB_SEND_TIMEOUT,
+-                                   fpi_device_get_cancellable (device),
++                                   NULL,
+                                    fpi_ssm_usb_transfer_cb,
+                                    NULL);
+           break;
+@@ -218,7 +299,7 @@ egismoc_cmd_run_state (FpiSsm   *ssm,
+                                   EGISMOC_USB_IN_RECV_LENGTH);
+       fpi_usb_transfer_submit (g_steal_pointer (&transfer),
+                                EGISMOC_USB_RECV_TIMEOUT,
+-                               fpi_device_get_cancellable (device),
++                               NULL,
+                                egismoc_cmd_receive_cb,
+                                fpi_ssm_get_data (ssm));
+       break;
+@@ -244,25 +325,6 @@ egismoc_cmd_ssm_done (FpiSsm   *ssm,
+     data->callback (device, NULL, 0, g_steal_pointer (&local_error));
+ }
+ 
+-/*
+- * Derive the 2 "check bytes" for write payloads
+- * 32-bit big-endian sum of all 16-bit words (including check bytes) MOD 0xFFFF
+- * should be 0, otherwise the device will reject the payload
+- */
+-static guint16
+-egismoc_get_check_bytes (FpiByteReader *reader)
+-{
+-  fp_dbg ("Get check bytes");
+-  size_t sum_values = 0;
+-  guint16 val;
+-
+-  fpi_byte_reader_set_pos (reader, 0);
+-
+-  while (fpi_byte_reader_get_uint16_be (reader, &val))
+-    sum_values += val;
+-
+-  return G_MAXUINT16 - (sum_values % G_MAXUINT16);
+-}
+ 
+ static void
+ egismoc_exec_cmd (FpDevice         *device,
+@@ -271,47 +333,18 @@ egismoc_exec_cmd (FpDevice         *device,
+                   GDestroyNotify    cmd_destroy,
+                   SynCmdMsgCallback callback)
+ {
+-  g_auto(FpiByteWriter) writer = {0};
+   g_autoptr(FpiUsbTransfer) transfer = NULL;
+   FpiDeviceEgisMoc *self = FPI_DEVICE_EGISMOC (device);
+   g_autofree CommandData *data = NULL;
+-  gsize buffer_out_length = 0;
+-  gboolean written = TRUE;
+-  guint16 check_value;
++  g_autofree guchar *frame = NULL;
+ 
+   fp_dbg ("Execute command and get response");
+ 
+-  /*
+-   * buffer_out should be a fully composed command (with prefix, check bytes, etc)
+-   * which looks like this:
+-   *   E G I S 00 00 00 01 {cb1} {cb2} {payload}
+-   * where cb1 and cb2 are some check bytes generated by the
+-   * egismoc_get_check_bytes() method and payload is what is passed via the cmd
+-   * parameter
+-   */
+-  buffer_out_length = egismoc_write_prefix_len
+-                      + EGISMOC_CHECK_BYTES_LENGTH
+-                      + cmd_length;
+-
+-  fpi_byte_writer_init_with_size (&writer, buffer_out_length +
+-                                  (buffer_out_length % 2 ? 1 : 0), TRUE);
+-
+-  /* Prefix */
+-  written &= fpi_byte_writer_put_data (&writer, egismoc_write_prefix,
+-                                       egismoc_write_prefix_len);
+-
+-  /* Check Bytes - leave them as 00 for now then later generate and copy over
+-   * the real ones */
+-  written &= fpi_byte_writer_change_pos (&writer, EGISMOC_CHECK_BYTES_LENGTH);
++  g_assert (cmd_length <= EGIS_MAX_FRAME - EGIS_HEADER);
+ 
+-  /* Command Payload */
+-  written &= fpi_byte_writer_put_data (&writer, cmd, cmd_length);
+-
+-  /* Now fetch and set the "real" check bytes based on the currently
+-   * assembled payload */
+-  check_value = egismoc_get_check_bytes (FPI_BYTE_READER (&writer));
+-  fpi_byte_writer_set_pos (&writer, egismoc_write_prefix_len);
+-  written &= fpi_byte_writer_put_uint16_be (&writer, check_value);
++  frame = g_malloc0 (EGIS_HEADER + cmd_length);
++  memcpy (frame + EGIS_HEADER, cmd, cmd_length);
++  egis_seal (frame, cmd_length);
+ 
+   /* destroy cmd if requested */
+   if (cmd_destroy)
+@@ -326,22 +359,14 @@ egismoc_exec_cmd (FpDevice         *device,
+   data->callback = callback;
+   fpi_ssm_set_data (self->cmd_ssm, g_steal_pointer (&data), g_free);
+ 
+-  if (!written)
+-    {
+-      fpi_ssm_start (self->cmd_ssm, egismoc_cmd_ssm_done);
+-      fpi_ssm_mark_failed (self->cmd_ssm,
+-                           fpi_device_error_new (FP_DEVICE_ERROR_PROTO));
+-      return;
+-    }
+-
+   transfer = fpi_usb_transfer_new (device);
+   transfer->short_is_error = TRUE;
+   transfer->ssm = self->cmd_ssm;
+ 
+   fpi_usb_transfer_fill_bulk_full (transfer,
+                                    EGISMOC_EP_CMD_OUT,
+-                                   fpi_byte_writer_reset_and_get_data (&writer),
+-                                   buffer_out_length,
++                                   g_steal_pointer (&frame),
++                                   EGIS_HEADER + cmd_length,
+                                    g_free);
+ 
+   g_assert (self->cmd_transfer == NULL);
+@@ -361,10 +386,10 @@ egismoc_wait_finger_ssm_done (FpiSsm   *ssm,
+   g_assert (!self->wait_finger_ssm || self->wait_finger_ssm == ssm);
+ 
+   self->wait_finger_ssm = NULL;
+-  self->wait_finger_start = 0;
+ 
+-  if (error && g_strcmp0 (error->message, "Operation was cancelled") != 0)
+-    fpi_device_action_error (device, error);
++  /* The task must not outlive the wait, or it would block any later action */
++  if (error)
++    fpi_ssm_mark_failed (self->task_ssm, error);
+ }
+ 
+ static void
+@@ -383,12 +408,7 @@ egismoc_finger_on_sensor_cb (FpiUsbTransfer *transfer,
+       return;
+     }
+ 
+-  /* finger is "present" when buffer begins with "SIGE" and ends in valid suffix */
+-  if (memcmp (transfer->buffer, egismoc_read_prefix, 4) == 0 &&
+-      egismoc_validate_response_suffix (transfer->buffer,
+-                                        transfer->actual_length,
+-                                        rsp_sensor_has_finger_suffix,
+-                                        rsp_sensor_has_finger_suffix_len))
++  if (egis_finger_present (transfer->buffer, transfer->actual_length))
+     {
+       fpi_device_report_finger_status (device, FP_FINGER_STATUS_PRESENT);
+       fpi_ssm_next_state (transfer->ssm);
+@@ -410,28 +430,19 @@ egismoc_wait_finger_run_state (FpiSsm   *ssm,
+   switch (fpi_ssm_get_cur_state (ssm))
+     {
+     case WAIT_FINGER_NOT_ON_SENSOR:
+-      if (self->wait_finger_start + EGISMOC_FINGER_ON_SENSOR_TIMEOUT_USEC > g_get_monotonic_time ())
+-        {
+-          transfer = fpi_usb_transfer_new (device);
+-          fpi_usb_transfer_fill_interrupt (transfer, EGISMOC_EP_CMD_INTERRUPT_IN,
+-                                           EGISMOC_USB_INTERRUPT_IN_RECV_LENGTH);
+-
+-          transfer->ssm = ssm;
+-          /* Interrupt on this device always returns 1 byte short; this is expected */
+-          transfer->short_is_error = FALSE;
+-
+-          fpi_usb_transfer_submit (g_steal_pointer (&transfer),
+-                                   EGISMOC_USB_INTERRUPT_TIMEOUT,
+-                                   self->interrupt_cancellable,
+-                                   egismoc_finger_on_sensor_cb,
+-                                   NULL);
+-        }
+-      else
+-        {
+-          fpi_ssm_mark_failed (ssm, fpi_device_error_new_msg (FP_DEVICE_ERROR_GENERAL,
+-                                                              "Timed out trying to detect "
+-                                                              "finger on sensor"));
+-        }
++      transfer = fpi_usb_transfer_new (device);
++      fpi_usb_transfer_fill_interrupt (transfer, EGISMOC_EP_CMD_INTERRUPT_IN,
++                                       EGISMOC_USB_INTERRUPT_IN_RECV_LENGTH);
++
++      transfer->ssm = ssm;
++      /* Interrupt on this device always returns 1 byte short; this is expected */
++      transfer->short_is_error = FALSE;
++
++      fpi_usb_transfer_submit (g_steal_pointer (&transfer),
++                               EGISMOC_USB_INTERRUPT_TIMEOUT,
++                               self->interrupt_cancellable,
++                               egismoc_finger_on_sensor_cb,
++                               NULL);
+       break;
+ 
+     case WAIT_FINGER_ON_SENSOR:
+@@ -447,8 +458,6 @@ egismoc_wait_finger_on_sensor (FpDevice *device)
+   fp_dbg ("Wait for finger on sensor");
+   FpiDeviceEgisMoc *self = FPI_DEVICE_EGISMOC (device);
+ 
+-  self->wait_finger_start = g_get_monotonic_time ();
+-
+   fpi_device_report_finger_status (device, FP_FINGER_STATUS_NEEDED);
+ 
+   g_assert (self->wait_finger_ssm == NULL);
+@@ -464,10 +473,7 @@ egismoc_list_fill_enrolled_ids_cb (FpDevice *device,
+ {
+   fp_dbg ("List callback");
+   FpiDeviceEgisMoc *self = FPI_DEVICE_EGISMOC (device);
+-  const guint8 *data;
+-  guchar *enrollment_id = NULL;
+-  FpiByteReader reader;
+-  gboolean read = TRUE;
++  gsize n_ids = 0;
+ 
+   if (error)
+     {
+@@ -475,36 +481,19 @@ egismoc_list_fill_enrolled_ids_cb (FpDevice *device,
+       return;
+     }
+ 
+-  g_clear_pointer (&self->enrolled_ids, g_ptr_array_unref);
+-  self->enrolled_ids = g_ptr_array_new_with_free_func (g_free);
+-
+-  fpi_byte_reader_init (&reader, buffer_in, length_in);
+-
+-  read &= fpi_byte_reader_set_pos (&reader, EGISMOC_LIST_RESPONSE_PREFIX_SIZE);
+-
+-  /*
+-   * Each enrollment_id will be returned in this response as a 32 byte array
+-   * The other stuff in the payload is 16 bytes long, so if there is at least 1
+-   * print then the length should be at least 16+32=48 bytes long
+-   */
+-  while (read)
++  if (!egis_parse_list (buffer_in, length_in, &n_ids))
+     {
+-      read &= fpi_byte_reader_get_data (&reader, SDCP_ENROLLMENT_ID_SIZE, &data);
+-      if (!read)
+-        break;
+-
+-      enrollment_id = g_malloc0 (SDCP_ENROLLMENT_ID_SIZE);
+-      memcpy (enrollment_id, data, SDCP_ENROLLMENT_ID_SIZE);
+-
+-      fp_dbg ("Device ID %0d:", self->enrolled_ids->len + 1);
+-      fp_dbg_hex_dump_bytes (enrollment_id, SDCP_ENROLLMENT_ID_SIZE);
+-
+-      g_ptr_array_add (self->enrolled_ids, g_steal_pointer (&enrollment_id));
+-      g_free (enrollment_id);
++      fpi_ssm_mark_failed (self->task_ssm,
++                           fpi_device_error_new_msg (FP_DEVICE_ERROR_PROTO,
++                                                     "Device failed to list its prints"));
++      return;
+     }
+ 
+-  fp_info ("Number of currently enrolled fingerprints on the device is %d",
+-           self->enrolled_ids->len);
++  g_clear_pointer (&self->enrolled_ids, g_byte_array_unref);
++  self->enrolled_ids = g_byte_array_new ();
++  g_byte_array_append (self->enrolled_ids, buffer_in + EGIS_HEADER, n_ids * EGIS_ID_SIZE);
++
++  fp_info ("Number of currently enrolled fingerprints on the device is %zu", n_ids);
+ 
+   if (self->task_ssm)
+     fpi_ssm_next_state (self->task_ssm);
+@@ -528,12 +517,8 @@ egismoc_list_run_state (FpiSsm   *ssm,
+ 
+     case LIST_RETURN_ENROLLED_PRINTS:
+       ids = g_ptr_array_new_with_free_func ((GDestroyNotify) g_bytes_unref);
+-      for (gint i = 0; i < self->enrolled_ids->len; i++)
+-        {
+-          GBytes *id = g_bytes_new (g_ptr_array_index (self->enrolled_ids, i),
+-                                    SDCP_ENROLLMENT_ID_SIZE);
+-          g_ptr_array_add (ids, g_steal_pointer (&id));
+-        }
++      for (gsize i = 0; i < self->enrolled_ids->len; i += EGIS_ID_SIZE)
++        g_ptr_array_add (ids, g_bytes_new (self->enrolled_ids->data + i, EGIS_ID_SIZE));
+       fpi_sdcp_device_list_complete (sdcp_device, g_steal_pointer (&ids), NULL);
+       fpi_ssm_next_state (ssm);
+       break;
+@@ -553,121 +538,6 @@ egismoc_list (FpSdcpDevice *sdcp_device)
+   fpi_ssm_start (self->task_ssm, egismoc_task_ssm_done);
+ }
+ 
+-static guchar *
+-egismoc_get_delete_cmd (FpDevice *device,
+-                        FpPrint  *delete_print,
+-                        gsize    *length_out)
+-{
+-  fp_dbg ("Get delete command");
+-  FpiDeviceEgisMoc *self = FPI_DEVICE_EGISMOC (device);
+-  g_auto(FpiByteWriter) writer = {0};
+-  g_autoptr(GBytes) enrollment_id = NULL;
+-  g_autofree guchar *result = NULL;
+-  gboolean written = TRUE;
+-
+-  /*
+-   * The final command body should contain:
+-   * 1) hard-coded 00 00
+-   * 2) 2-byte size indiciator, 20*Number deleted identifiers plus 7 in form of:
+-   *    num_to_delete * 0x20 + 0x07
+-   *    Since max prints can be higher than 7 then this goes up to 2 bytes
+-   *    (e9 + 9 = 109)
+-   * 3) Hard-coded prefix (cmd_delete_prefix)
+-   * 4) 2-byte size indiciator, 20*Number of enrolled identifiers without plus 7
+-   *    (num_to_delete * 0x20)
+-   * 5) All of the currently registered prints to delete in their 32-byte device
+-   *    identifiers (enrolled_list)
+-   */
+-
+-  int num_to_delete = 0;
+-  if (delete_print)
+-    num_to_delete = 1;
+-  else if (self->enrolled_ids)
+-    num_to_delete = self->enrolled_ids->len;
+-
+-  const gsize body_length = sizeof (guchar) * SDCP_ENROLLMENT_ID_SIZE * num_to_delete;
+-  /* total_length is the 6 various bytes plus prefix and body payload */
+-  const gsize total_length = (sizeof (guchar) * 6) + cmd_delete_prefix_len + body_length;
+-
+-  /* pre-fill entire payload with 00s */
+-  fpi_byte_writer_init_with_size (&writer, total_length, TRUE);
+-
+-  /* start with 00 00 (just move starting offset up by 2) */
+-  written &= fpi_byte_writer_set_pos (&writer, 2);
+-
+-  /* Size Counter bytes */
+-  /* "easiest" way to handle 2-bytes size for counter is to hard-code logic for
+-   * when we go to the 2nd byte
+-   * note this will not work in case any model ever supports more than 14 prints
+-   * (assumed max is 10) */
+-  if (num_to_delete > 7)
+-    {
+-      written &= fpi_byte_writer_put_uint8 (&writer, 0x01);
+-      written &= fpi_byte_writer_put_uint8 (&writer, ((num_to_delete - 8) * 0x20) + 0x07);
+-    }
+-  else
+-    {
+-      /* first byte is 0x00, just skip it */
+-      written &= fpi_byte_writer_change_pos (&writer, 1);
+-      written &= fpi_byte_writer_put_uint8 (&writer, (num_to_delete * 0x20) + 0x07);
+-    }
+-
+-  /* command prefix */
+-  written &= fpi_byte_writer_put_data (&writer, cmd_delete_prefix,
+-                                       cmd_delete_prefix_len);
+-
+-  /* 2-bytes size logic for counter again */
+-  if (num_to_delete > 7)
+-    {
+-      written &= fpi_byte_writer_put_uint8 (&writer, 0x01);
+-      written &= fpi_byte_writer_put_uint8 (&writer, (num_to_delete - 8) * 0x20);
+-    }
+-  else
+-    {
+-      /* first byte is 0x00, just skip it */
+-      written &= fpi_byte_writer_change_pos (&writer, 1);
+-      written &= fpi_byte_writer_put_uint8 (&writer, num_to_delete * 0x20);
+-    }
+-
+-  /* append desired enrollment_id(s) */
+-
+-  /* if passed a delete_print then fetch its ID from the FpPrint */
+-  if (delete_print)
+-    {
+-      fpi_sdcp_device_get_print_id (delete_print, &enrollment_id);
+-      if (!enrollment_id)
+-        {
+-          fpi_ssm_mark_failed (self->task_ssm,
+-                               fpi_device_error_new_msg (FP_DEVICE_ERROR_DATA_INVALID,
+-                                                         "Print data missing ID"));
+-          return NULL;
+-        }
+-
+-      fp_dbg ("Delete enrollment ID:");
+-      fp_dbg_hex_dump_gbytes (enrollment_id);
+-
+-      written &= fpi_byte_writer_put_data (&writer,
+-                                           g_bytes_get_data (enrollment_id, NULL),
+-                                           g_bytes_get_size (enrollment_id));
+-    }
+-  /* Otherwise assume this is a "clear" - just loop through and append all enrolled IDs */
+-  else if (self->enrolled_ids)
+-    {
+-      for (guint i = 0; i < self->enrolled_ids->len && written; i++)
+-        {
+-          written &= fpi_byte_writer_put_data (&writer,
+-                                               g_ptr_array_index (self->enrolled_ids, i),
+-                                               SDCP_ENROLLMENT_ID_SIZE);
+-        }
+-    }
+-
+-  g_assert (written);
+-
+-  if (length_out)
+-    *length_out = total_length;
+-
+-  return fpi_byte_writer_reset_and_get_data (&writer);
+-}
+ 
+ static void
+ egismoc_delete_cb (FpDevice *device,
+@@ -685,10 +555,7 @@ egismoc_delete_cb (FpDevice *device,
+     }
+ 
+   /* Check that the read payload indicates "success" with the delete */
+-  if (egismoc_validate_response_prefix (buffer_in,
+-                                        length_in,
+-                                        rsp_delete_success_prefix,
+-                                        rsp_delete_success_prefix_len))
++  if (egis_status (buffer_in, length_in) == EGIS_STATUS_OK)
+     {
+       if (fpi_device_get_current_action (device) == FPI_DEVICE_ACTION_CLEAR_STORAGE)
+         {
+@@ -720,40 +587,49 @@ egismoc_delete_run_state (FpiSsm   *ssm,
+                           FpDevice *device)
+ {
+   FpiDeviceEgisMoc *self = FPI_DEVICE_EGISMOC (device);
+-  g_autofree guchar *payload = NULL;
+-  gsize payload_length = 0;
+-  GError *error = NULL;
++  FpPrint *delete_print = fpi_ssm_get_data (ssm);
++  g_autoptr(GBytes) id = NULL;
++  const guint8 *ids;
++  gsize ids_len = 0;
++  guchar *payload = NULL;
+ 
+   switch (fpi_ssm_get_cur_state (ssm))
+     {
+     case DELETE_GET_ENROLLED_IDS:
+-      /* get enrolled_ids from device for use building delete payload below */
+       egismoc_exec_cmd (device, cmd_list, cmd_list_len, NULL,
+                         egismoc_list_fill_enrolled_ids_cb);
+       break;
+ 
+     case DELETE_DELETE:
+-      if (fpi_device_get_current_action (device) == FPI_DEVICE_ACTION_DELETE)
++      if (delete_print)
+         {
+-          payload = egismoc_get_delete_cmd (device, fpi_ssm_get_data (ssm),
+-                                            &payload_length);
++          fpi_sdcp_device_get_print_id (delete_print, &id);
++          if (!id || g_bytes_get_size (id) != EGIS_ID_SIZE)
++            {
++              fpi_ssm_mark_failed (ssm,
++                                   fpi_device_error_new_msg (FP_DEVICE_ERROR_DATA_INVALID,
++                                                             "Print data missing ID"));
++              return;
++            }
++          ids = g_bytes_get_data (id, &ids_len);
+         }
+       else
+         {
+-          if (self->enrolled_ids->len == 0)
++          ids = self->enrolled_ids->data;
++          ids_len = self->enrolled_ids->len;
++          if (ids_len == 0)
+             {
+-              error = fpi_device_error_new_msg (FP_DEVICE_ERROR_DATA_NOT_FOUND,
+-                                                "Clear attempted when there are no prints "
+-                                                "currently stored on the device");
+-              fpi_device_delete_complete (device, error);
+-              fpi_ssm_mark_failed (self->task_ssm, error);
++              fpi_ssm_mark_failed (ssm,
++                                   fpi_device_error_new_msg (FP_DEVICE_ERROR_DATA_NOT_FOUND,
++                                                             "Clear attempted when there are no prints "
++                                                             "currently stored on the device"));
+               return;
+             }
+-
+-          payload = egismoc_get_delete_cmd (device, NULL, &payload_length);
+         }
+ 
+-      egismoc_exec_cmd (device, g_steal_pointer (&payload), payload_length,
++      payload = g_malloc0 (EGIS_DELETE_SIZE (ids_len / EGIS_ID_SIZE));
++      egis_build_delete (payload, ids, ids_len / EGIS_ID_SIZE);
++      egismoc_exec_cmd (device, payload, EGIS_DELETE_SIZE (ids_len / EGIS_ID_SIZE),
+                         g_free, egismoc_delete_cb);
+       break;
+     }
+@@ -765,6 +641,18 @@ egismoc_clear_storage (FpDevice *device)
+   fp_dbg ("Clear storage");
+   FpiDeviceEgisMoc *self = FPI_DEVICE_EGISMOC (device);
+ 
++  /* This also erases what other operating systems have stored */
++  if (g_strcmp0 (g_getenv ("EGISMOC_ALLOW_CLEAR_STORAGE"), "1") != 0)
++    {
++      fpi_device_clear_storage_complete (device,
++                                         fpi_device_error_new_msg (FP_DEVICE_ERROR_NOT_SUPPORTED,
++                                                                   "Refusing to erase prints of other "
++                                                                   "operating systems, set "
++                                                                   "EGISMOC_ALLOW_CLEAR_STORAGE=1 to "
++                                                                   "do it anyway"));
++      return;
++    }
++
+   g_assert (self->task_ssm == NULL);
+   self->task_ssm = fpi_ssm_new (device,
+                                 egismoc_delete_run_state,
+@@ -781,6 +669,24 @@ egismoc_delete (FpDevice *device)
+ 
+   fpi_device_get_delete_data (device, &delete_print);
+ 
++  switch (egis_delete_policy (egismoc_get_owner (delete_print)))
++    {
++    case EGIS_DELETE_ERASE:
++      break;
++
++    case EGIS_DELETE_FORGET:
++      fp_info ("Print is shared with another operating system, keeping it on the device");
++      fpi_device_delete_complete (device, NULL);
++      return;
++
++    case EGIS_DELETE_REFUSE:
++    default:
++      fpi_device_delete_complete (device,
++                                  fpi_device_error_new_msg (FP_DEVICE_ERROR_NOT_SUPPORTED,
++                                                            "Print was not enrolled by this host"));
++      return;
++    }
++
+   g_assert (self->task_ssm == NULL);
+   self->task_ssm = fpi_ssm_new (device,
+                                 egismoc_delete_run_state,
+@@ -799,14 +705,18 @@ egismoc_enroll_commit_complete_cb (FpDevice *device,
+   fp_dbg ("Enroll commit complete callback");
+   FpiDeviceEgisMoc *self = FPI_DEVICE_EGISMOC (device);
+   FpSdcpDevice *sdcp_device = FP_SDCP_DEVICE (device);
++  FpPrint *print = NULL;
+ 
++  /* The print is stored by now, whatever became of the reset. The next action
++   * connects and resets anyway. */
+   if (error)
+     {
+-      fpi_ssm_mark_failed (self->task_ssm, error);
+-      fpi_sdcp_device_enroll_commit_complete (sdcp_device, error);
+-      return;
++      fp_warn ("Sensor did not reset after enrolling: %s", error->message);
++      g_error_free (error);
+     }
+ 
++  fpi_device_get_enroll_data (device, &print);
++  egismoc_mark_print (self, print, EGISMOC_OWNER_HOST);
+   fpi_sdcp_device_enroll_commit_complete (sdcp_device, NULL);
+   fpi_ssm_next_state (self->task_ssm);
+ }
+@@ -819,26 +729,20 @@ egismoc_enroll_commit_cb (FpDevice *device,
+ {
+   fp_dbg ("Enroll commit callback");
+   FpiDeviceEgisMoc *self = FPI_DEVICE_EGISMOC (device);
+-  FpSdcpDevice *sdcp_device = FP_SDCP_DEVICE (device);
+ 
+   g_clear_pointer (&self->enrollment_nonce, g_bytes_unref);
+ 
+   if (error)
+     {
+       fpi_ssm_mark_failed (self->task_ssm, error);
+-      fpi_sdcp_device_enroll_commit_complete (sdcp_device, error);
+       return;
+     }
+ 
+-  if (!egismoc_validate_response_suffix (buffer_in,
+-                                         length_in,
+-                                         rsp_commit_success_suffix,
+-                                         rsp_commit_success_suffix_len))
++  if (egis_status (buffer_in, length_in) != EGIS_STATUS_OK)
+     {
+-      g_propagate_error (&error, fpi_device_error_new_msg (FP_DEVICE_ERROR_UNTRUSTED,
+-                                                           "Enrollment was rejected by the device"));
++      error = fpi_device_error_new_msg (FP_DEVICE_ERROR_UNTRUSTED,
++                                        "Enrollment was rejected by the device");
+       fpi_ssm_mark_failed (self->task_ssm, error);
+-      fpi_sdcp_device_enroll_commit_complete (sdcp_device, error);
+       return;
+     }
+ 
+@@ -851,32 +755,18 @@ egismoc_enroll_commit (FpSdcpDevice *sdcp_device,
+                        GBytes       *id)
+ {
+   fp_dbg ("Enroll commit");
+-  FpiDeviceEgisMoc *self = FPI_DEVICE_EGISMOC (sdcp_device);
+-  g_auto(FpiByteWriter) writer = {0};
+-  g_autoptr(GError) error = NULL;
+-  const guint8 *new_id;
+-  gsize new_id_len = 0;
+-  gsize payload_len = 0;
++  guchar *payload = NULL;
+ 
+-  fpi_byte_writer_init (&writer);
+-  if (!fpi_byte_writer_put_data (&writer, cmd_new_print_prefix,
+-                                 cmd_new_print_prefix_len))
+-    goto out_fail;
++  g_assert (g_bytes_get_size (id) == EGIS_ID_SIZE);
+ 
+-  new_id = g_bytes_get_data (id, &new_id_len);
++  payload = g_malloc0 (cmd_new_print_prefix_len + EGIS_ID_SIZE);
++  memcpy (payload, cmd_new_print_prefix, cmd_new_print_prefix_len);
++  memcpy (payload + cmd_new_print_prefix_len, g_bytes_get_data (id, NULL), EGIS_ID_SIZE);
+ 
+-  if (!fpi_byte_writer_put_data (&writer, new_id, new_id_len))
+-    goto out_fail;
+-
+-  payload_len = fpi_byte_writer_get_size (&writer);
+-  egismoc_exec_cmd (FP_DEVICE (self), fpi_byte_writer_reset_and_get_data (&writer),
+-                    payload_len, g_free, egismoc_enroll_commit_cb);
+-  return;
+-
+-out_fail:
+-  g_propagate_error (&error, fpi_device_error_new (FP_DEVICE_ERROR_PROTO));
+-  fpi_ssm_mark_failed (self->task_ssm, error);
+-  fpi_sdcp_device_enroll_commit_complete (sdcp_device, error);
++  FPI_DEVICE_EGISMOC (sdcp_device)->committing = TRUE;
++  egismoc_exec_cmd (FP_DEVICE (sdcp_device), payload,
++                    cmd_new_print_prefix_len + EGIS_ID_SIZE,
++                    g_free, egismoc_enroll_commit_cb);
+ }
+ 
+ static void
+@@ -938,10 +828,7 @@ egismoc_read_capture_cb (FpDevice *device,
+     }
+ 
+   /* Check that the read payload indicates "success" */
+-  if (egismoc_validate_response_suffix (buffer_in,
+-                                        length_in,
+-                                        rsp_read_success_suffix,
+-                                        rsp_read_success_suffix_len))
++  if (egis_status (buffer_in, length_in) == EGIS_STATUS_OK)
+     {
+       egismoc_enroll_status_report (device, enroll_print,
+                                     ENROLL_STATUS_PARTIAL_OK, NULL);
+@@ -951,17 +838,12 @@ egismoc_read_capture_cb (FpDevice *device,
+       /* If not success then the sensor can either report "off center" or "sensor is dirty" */
+ 
+       /* "Off center" */
+-      if (egismoc_validate_response_suffix (buffer_in,
+-                                            length_in,
+-                                            rsp_read_offcenter_suffix,
+-                                            rsp_read_offcenter_suffix_len))
++      if (egis_status (buffer_in, length_in) == EGIS_STATUS_OFF_CENTER)
+         error = fpi_device_retry_new (FP_DEVICE_RETRY_CENTER_FINGER);
+ 
+       /* "Sensor is dirty" */
+-      else if (egismoc_validate_response_prefix (buffer_in,
+-                                                 length_in,
+-                                                 rsp_read_dirty_prefix,
+-                                                 rsp_read_dirty_prefix_len))
++      else if (length_in == EGIS_HEADER + EGIS_STATUS_SIZE &&
++               egis_status_is_retry (egis_status (buffer_in, length_in)))
+         error = fpi_device_retry_new_msg (FP_DEVICE_RETRY_REMOVE_FINGER,
+                                           "Your device is having trouble recognizing you. "
+                                           "Make sure your sensor is clean.");
+@@ -988,7 +870,7 @@ egismoc_enroll_starting_cb (FpDevice *device,
+ {
+   fp_dbg ("Enroll starting callback");
+   FpiDeviceEgisMoc *self = FPI_DEVICE_EGISMOC (device);
+-  g_autofree gchar *enrollment_nonce_hex = NULL;
++  gsize nonce = 0;
+ 
+   if (error)
+     {
+@@ -996,10 +878,7 @@ egismoc_enroll_starting_cb (FpDevice *device,
+       return;
+     }
+ 
+-  if (!egismoc_validate_response_suffix (buffer_in,
+-                                         length_in,
+-                                         rsp_enroll_starting_suffix,
+-                                         rsp_enroll_starting_suffix_len))
++  if (!egis_parse_nonce (buffer_in, length_in, &nonce))
+     {
+       fpi_ssm_mark_failed (self->task_ssm,
+                            fpi_device_error_new_msg (FP_DEVICE_ERROR_PROTO,
+@@ -1009,9 +888,7 @@ egismoc_enroll_starting_cb (FpDevice *device,
+ 
+   /* clear and fetch SDCP device enrollment nonce from response */
+   g_clear_pointer (&self->enrollment_nonce, g_bytes_unref);
+-  self->enrollment_nonce = g_bytes_new (buffer_in
+-                                        + EGISMOC_ENROLL_STARTING_RESPONSE_PREFIX_SIZE,
+-                                        SDCP_NONCE_SIZE);
++  self->enrollment_nonce = g_bytes_new (buffer_in + nonce, EGIS_NONCE_SIZE);
+ 
+   fpi_ssm_next_state (self->task_ssm);
+ }
+@@ -1024,6 +901,12 @@ egismoc_enroll_check_cb (FpDevice *device,
+ {
+   fp_dbg ("Enroll check callback");
+   FpiDeviceEgisMoc *self = FPI_DEVICE_EGISMOC (device);
++  g_autoptr(GBytes) nonce = NULL;
++  g_autoptr(GBytes) id = NULL;
++  g_autoptr(GBytes) mac = NULL;
++  FpPrint *print = NULL;
++  gsize mac_at = 0;
++  gsize id_at = 0;
+ 
+   if (error)
+     {
+@@ -1031,15 +914,40 @@ egismoc_enroll_check_cb (FpDevice *device,
+       return;
+     }
+ 
+-  /* Check that the read payload reports "not yet enrolled" */
+-  if (egismoc_validate_response_suffix (buffer_in,
+-                                        length_in,
+-                                        rsp_check_not_yet_enrolled_suffix,
+-                                        rsp_check_not_yet_enrolled_suffix_len))
+-    fpi_ssm_next_state (self->task_ssm);
+-  else
+-    egismoc_enroll_status_report (device, NULL, ENROLL_STATUS_DUPLICATE,
+-                                  fpi_device_error_new (FP_DEVICE_ERROR_DATA_DUPLICATE));
++  if (egis_status (buffer_in, length_in) == EGIS_STATUS_NO_MATCH)
++    {
++      fpi_ssm_next_state (self->task_ssm);
++      return;
++    }
++
++  if (!egis_parse_identity (buffer_in, length_in, &mac_at, &id_at))
++    {
++      fpi_ssm_mark_failed (self->task_ssm,
++                           fpi_device_error_new_msg (FP_DEVICE_ERROR_PROTO,
++                                                     "Unrecognized response from device"));
++      return;
++    }
++
++  /*
++   * The sensor already knows this finger. fprintd made sure that none of its
++   * own prints match before it started to enroll, so this one was enrolled by
++   * another operating system. The sensor will not store the same finger twice,
++   * but there is no need to: use the existing template and leave it in place.
++   */
++  mac = g_bytes_new (buffer_in + mac_at, EGIS_MAC_SIZE);
++  id = g_bytes_new (buffer_in + id_at, EGIS_ID_SIZE);
++  nonce = g_bytes_new (identify_nonce, sizeof (identify_nonce));
++  if (!fpi_sdcp_device_enroll_existing (FP_SDCP_DEVICE (device), nonce, id, mac, &error))
++    {
++      fpi_ssm_mark_failed (self->task_ssm, error);
++      return;
++    }
++
++  fp_info ("Finger is already enrolled by another operating system, sharing its print");
++  fpi_device_get_enroll_data (device, &print);
++  egismoc_mark_print (self, print, EGISMOC_OWNER_SHARED);
++  fpi_device_enroll_complete (device, g_object_ref (print), NULL);
++  fpi_ssm_mark_completed (self->task_ssm);
+ }
+ 
+ /*
+@@ -1051,115 +959,14 @@ static guchar *
+ egismoc_get_check_cmd (FpDevice *device,
+                        gsize    *length_out)
+ {
+-  fp_dbg ("Get check command");
+   FpiDeviceEgisMoc *self = FPI_DEVICE_EGISMOC (device);
+-  g_auto(FpiByteWriter) writer = {0};
+-  g_autofree guchar *result = NULL;
+-  gboolean written = TRUE;
+-
+-  /*
+-   * The final command body should contain:
+-   * 1) hard-coded 00 00
+-   * 2) 2-byte size indiciator, 20*Number enrolled identifiers plus 9 in form of:
+-   *    (enrolled_ids->len + 1) * 0x20 + 0x09
+-   *    Since max prints can be higher than 7 then this goes up to 2 bytes
+-   *    (e9 + 9 = 109)
+-   * 3) Hard-coded prefix (cmd_check_prefix)
+-   * 4) 2-byte size indiciator, 20*Number of enrolled identifiers without plus 9
+-   *    ((enrolled_ids->len + 1) * 0x20)
+-   * 5) SDCP Identify nonce (always hard-coded 32 * 0x00 bytes on these devices)
+-   * 6) All of the currently registered prints in their 32-byte device identifiers
+-   *    (enrolled_list)
+-   * 7) Hard-coded suffix (cmd_check_suffix)
+-   */
+-
+-  g_assert (self->enrolled_ids);
+-  const gsize body_length = sizeof (guchar) * self->enrolled_ids->len * SDCP_ENROLLMENT_ID_SIZE;
+-
+-  /* prefix length can depend on the type */
+-  const gsize check_prefix_length = (fpi_device_get_driver_data (device) &
+-                                     EGISMOC_DRIVER_CHECK_PREFIX_TYPE2) ?
+-                                    cmd_check_prefix_type2_len :
+-                                    cmd_check_prefix_type1_len;
+-
+-  /* total_length is the 6 various bytes plus all other prefixes/suffixes and
+-   * the body payload */
+-  const gsize total_length = (sizeof (guchar) * 6)
+-                             + check_prefix_length
+-                             + SDCP_NONCE_SIZE
+-                             + body_length
+-                             + cmd_check_suffix_len;
+-
+-  /* pre-fill entire payload with 00s */
+-  fpi_byte_writer_init_with_size (&writer, total_length, TRUE);
+-
+-  /* start with 00 00 (just move starting offset up by 2) */
+-  written &= fpi_byte_writer_set_pos (&writer, 2);
+-
+-  /* Size Counter bytes */
+-  /* "easiest" way to handle 2-bytes size for counter is to hard-code logic for
+-   * when we go to the 2nd byte
+-   * note this will not work in case any model ever supports more than 14 prints
+-   * (assumed max is 10) */
+-  if (self->enrolled_ids->len > 6)
+-    {
+-      written &= fpi_byte_writer_put_uint8 (&writer, 0x01);
+-      written &= fpi_byte_writer_put_uint8 (&writer,
+-                                            ((self->enrolled_ids->len - 7) * 0x20)
+-                                            + 0x09);
+-    }
+-  else
+-    {
+-      /* first byte is 0x00, just skip it */
+-      written &= fpi_byte_writer_change_pos (&writer, 1);
+-      written &= fpi_byte_writer_put_uint8 (&writer,
+-                                            ((self->enrolled_ids->len + 1) * 0x20) +
+-                                            0x09);
+-    }
+-
+-  /* command prefix */
+-  if (fpi_device_get_driver_data (device) & EGISMOC_DRIVER_CHECK_PREFIX_TYPE2)
+-    written &= fpi_byte_writer_put_data (&writer, cmd_check_prefix_type2,
+-                                         cmd_check_prefix_type2_len);
+-  else
+-    written &= fpi_byte_writer_put_data (&writer, cmd_check_prefix_type1,
+-                                         cmd_check_prefix_type1_len);
+-
+-  /* 2-bytes size logic for counter again */
+-  if (self->enrolled_ids->len > 6)
+-    {
+-      written &= fpi_byte_writer_put_uint8 (&writer, 0x01);
+-      written &= fpi_byte_writer_put_uint8 (&writer,
+-                                            (self->enrolled_ids->len - 7) * 0x20);
+-    }
+-  else
+-    {
+-      /* first byte is 0x00, just skip it */
+-      written &= fpi_byte_writer_change_pos (&writer, 1);
+-      written &= fpi_byte_writer_put_uint8 (&writer,
+-                                            (self->enrolled_ids->len + 1) * 0x20);
+-    }
+-
+-  /* skip ahead to leave Identify nonce as 00s (always 00s for egismoc devices) */
+-  written &= fpi_byte_writer_change_pos (&writer, SDCP_NONCE_SIZE);
+-
+-  /* add each of the enrolled IDs */
+-  for (guint i = 0; i < self->enrolled_ids->len && written; i++)
+-    {
+-      written &= fpi_byte_writer_put_data (&writer,
+-                                           g_ptr_array_index (self->enrolled_ids, i),
+-                                           SDCP_ENROLLMENT_ID_SIZE);
+-    }
+-
+-  /* command suffix */
+-  written &= fpi_byte_writer_put_data (&writer, cmd_check_suffix,
+-                                       cmd_check_suffix_len);
+-  g_assert (written);
+-
+-  if (length_out)
+-    *length_out = total_length;
++  const gboolean type2 = !!(fpi_device_get_driver_data (device) &
++                            EGISMOC_DRIVER_CHECK_PREFIX_TYPE2);
++  const gsize n_ids = self->enrolled_ids->len / EGIS_ID_SIZE;
++  guchar *payload = g_malloc0 (EGIS_CHECK_SIZE (n_ids));
+ 
+-  return fpi_byte_writer_reset_and_get_data (&writer);
++  *length_out = egis_build_check (payload, self->enrolled_ids->data, n_ids, type2);
++  return payload;
+ }
+ 
+ static void
+@@ -1181,7 +988,7 @@ egismoc_enroll_run_state (FpiSsm   *ssm,
+       break;
+ 
+     case ENROLL_CHECK_ENROLLED_NUM:
+-      if (self->enrolled_ids->len >= EGISMOC_MAX_ENROLL_NUM)
++      if (self->enrolled_ids->len >= EGIS_MAX_IDS * EGIS_ID_SIZE)
+         {
+           egismoc_enroll_status_report (device, enroll_print, ENROLL_STATUS_DEVICE_FULL,
+                                         fpi_device_error_new (FP_DEVICE_ERROR_DATA_FULL));
+@@ -1253,6 +1060,9 @@ egismoc_enroll_run_state (FpiSsm   *ssm,
+     case ENROLL_COMMIT:
+       g_assert (self->enrollment_nonce);
+       fpi_sdcp_device_enroll_commit (sdcp_device, self->enrollment_nonce, NULL);
++      /* Without a command there has been an error, which is reported already */
++      if (!self->cmd_ssm)
++        fpi_ssm_mark_completed (ssm);
+       break;
+     }
+ }
+@@ -1287,19 +1097,26 @@ egismoc_identify_complete_cb (FpDevice *device,
+ 
+   if (error)
+     {
+-      fpi_device_action_error (device, error);
+-      goto out;
++      fpi_ssm_mark_failed (self->task_ssm, error);
++      return;
+     }
+ 
+-  fpi_sdcp_device_identify_complete (sdcp_device, identify_print->id, identify_print->mac,
+-                                     identify_print->error);
++  if (identify_print->retry)
++    {
++      fpi_sdcp_device_identify_retry (sdcp_device,
++                                      fpi_device_retry_new (FP_DEVICE_RETRY_CENTER_FINGER));
++      if (fpi_device_get_current_action (device) == FPI_DEVICE_ACTION_VERIFY)
++        fpi_device_verify_complete (device, NULL);
++      else
++        fpi_device_identify_complete (device, NULL);
++    }
++  else
++    {
++      fpi_sdcp_device_identify_complete (sdcp_device, identify_print->id,
++                                         identify_print->mac, NULL);
++    }
+ 
+   fpi_ssm_next_state (self->task_ssm);
+-
+-out:
+-  g_clear_pointer (&identify_print->id, g_bytes_unref);
+-  g_clear_pointer (&identify_print->mac, g_bytes_unref);
+-  g_clear_pointer (&identify_print, g_free);
+ }
+ 
+ static void
+@@ -1312,54 +1129,38 @@ egismoc_identify_check_cb (FpDevice *device,
+   FpiDeviceEgisMoc *self = FPI_DEVICE_EGISMOC (device);
+   FpSdcpDevice *sdcp_device = FP_SDCP_DEVICE (device);
+   IdentifyPrint *identify_print = fpi_ssm_get_data (self->task_ssm);
+-  g_autofree guchar *nonce_buf = NULL;
+-  g_autoptr(GBytes) nonce = NULL;
+-
+-  g_return_if_fail (identify_print->id == NULL);
+-  g_return_if_fail (identify_print->mac == NULL);
++  gsize mac_at = 0;
++  gsize id_at = 0;
+ 
+   if (error)
+     {
+-      fpi_device_action_error (device, error);
++      fpi_ssm_mark_failed (self->task_ssm, error);
+       return;
+     }
+ 
+-  /* Check that the read payload indicates "match" */
+-  if (egismoc_validate_response_suffix (buffer_in,
+-                                        length_in,
+-                                        rsp_identify_match_suffix,
+-                                        rsp_identify_match_suffix_len))
++  if (egis_parse_identity (buffer_in, length_in, &mac_at, &id_at))
++    {
++      identify_print->mac = g_bytes_new (buffer_in + mac_at, EGIS_MAC_SIZE);
++      identify_print->id = g_bytes_new (buffer_in + id_at, EGIS_ID_SIZE);
++      fpi_sdcp_device_set_identify_data (sdcp_device,
++                                         g_bytes_new (identify_nonce, sizeof (identify_nonce)));
++      if (egismoc_id_is_from_foreign_sensor (device, identify_print->id))
++        {
++          fp_info ("Print was enrolled using another sensor, please enroll again");
++          g_clear_pointer (&identify_print->id, g_bytes_unref);
++          g_clear_pointer (&identify_print->mac, g_bytes_unref);
++        }
++    }
++  else if (egis_status_is_retry (egis_status (buffer_in, length_in)))
+     {
+-      /*
+-       * egismoc devices always use 00s for the identify nonce, so we should set
+-       * it here instead of using the default randomly generated nonce
+-       */
+-      nonce_buf = g_malloc0 (SDCP_NONCE_SIZE);
+-      nonce = g_bytes_new (nonce_buf, SDCP_NONCE_SIZE);
+-      fpi_sdcp_device_set_identify_data (sdcp_device, g_steal_pointer (&nonce));
+-
+-      /*
+-         Normally for SDCP the "Authorized Identity" response should be (id,m)
+-         but on egismoc devices there is a prefix, followed by (m,id) (yes, it
+-         is backwards), followed by a suffix.
+-       */
+-      identify_print->mac = g_bytes_new (buffer_in
+-                                         + EGISMOC_IDENTIFY_RESPONSE_PREFIX_SIZE,
+-                                         SDCP_MAC_SIZE);
+-      identify_print->id = g_bytes_new (buffer_in
+-                                        + EGISMOC_IDENTIFY_RESPONSE_PREFIX_SIZE
+-                                        + SDCP_MAC_SIZE,
+-                                        SDCP_ENROLLMENT_ID_SIZE);
++      identify_print->retry = TRUE;
+     }
+-  /* If device was not successfully read (not a valid "not matched") */
+-  else if (!egismoc_validate_response_suffix (buffer_in,
+-                                              length_in,
+-                                              rsp_identify_notmatch_suffix,
+-                                              rsp_identify_notmatch_suffix_len))
++  else if (egis_status (buffer_in, length_in) != EGIS_STATUS_NO_MATCH)
+     {
+-      g_propagate_error (&identify_print->error,
+-                         fpi_device_error_new_msg (FP_DEVICE_ERROR_PROTO,
+-                                                   "Unrecognized response from device"));
++      fpi_ssm_mark_failed (self->task_ssm,
++                           fpi_device_error_new_msg (FP_DEVICE_ERROR_PROTO,
++                                                     "Unrecognized response from device"));
++      return;
+     }
+ 
+   egismoc_exec_cmd (device, cmd_sensor_reset, cmd_sensor_reset_len,
+@@ -1373,6 +1174,7 @@ egismoc_identify_run_state (FpiSsm   *ssm,
+   FpiDeviceEgisMoc *self = FPI_DEVICE_EGISMOC (device);
+   g_autofree guchar *payload = NULL;
+   gsize payload_length = 0;
++  GPtrArray *gallery = NULL;
+ 
+   switch (fpi_ssm_get_cur_state (ssm))
+     {
+@@ -1383,9 +1185,13 @@ egismoc_identify_run_state (FpiSsm   *ssm,
+       break;
+ 
+     case IDENTIFY_CHECK_ENROLLED_NUM:
+-      if (self->enrolled_ids->len == 0)
++      if (fpi_device_get_current_action (device) == FPI_DEVICE_ACTION_IDENTIFY)
++        fpi_device_get_identify_data (device, &gallery);
++
++      /* Do not ask for a finger if there is nothing that it could match */
++      if (self->enrolled_ids->len == 0 || (gallery && gallery->len == 0))
+         {
+-          fpi_ssm_mark_failed (g_steal_pointer (&self->task_ssm),
++          fpi_ssm_mark_failed (ssm,
+                                fpi_device_error_new (FP_DEVICE_ERROR_DATA_NOT_FOUND));
+           return;
+         }
+@@ -1430,7 +1236,8 @@ egismoc_identify (FpSdcpDevice *sdcp_device)
+   self->task_ssm = fpi_ssm_new (FP_DEVICE (sdcp_device),
+                                 egismoc_identify_run_state,
+                                 IDENTIFY_STATES);
+-  fpi_ssm_set_data (self->task_ssm, g_steal_pointer (&identify_print), NULL);
++  fpi_ssm_set_data (self->task_ssm, g_steal_pointer (&identify_print),
++                    (GDestroyNotify) identify_print_free);
+   fpi_ssm_start (self->task_ssm, egismoc_task_ssm_done);
+ }
+ 
+@@ -1446,12 +1253,12 @@ egismoc_connect_cb (FpDevice *device,
+                     GError   *error)
+ {
+   fp_dbg ("SDCP ConnectResponse callback");
++  FpiDeviceEgisMoc *self = FPI_DEVICE_EGISMOC (device);
+   FpSdcpDevice *sdcp_device = FP_SDCP_DEVICE (device);
+   g_autoptr(GBytes) device_random = NULL;
+-  gsize model_certificate_len = 0;
++  EgisConnect parts;
+   g_autoptr(FpiSdcpClaim) claim = NULL;
+   g_autoptr(GBytes) mac = NULL;
+-  int pos = EGISMOC_CONNECT_RESPONSE_PREFIX_SIZE;
+ 
+   if (error)
+     {
+@@ -1459,78 +1266,28 @@ egismoc_connect_cb (FpDevice *device,
+       return;
+     }
+ 
+-  /* Check that the read payload indicates "success" */
+-  if (!egismoc_validate_response_suffix (buffer_in,
+-                                         length_in,
+-                                         rsp_sdcp_connect_success_suffix,
+-                                         rsp_sdcp_connect_success_suffix_len))
+-    {
+-      fpi_sdcp_device_connect_complete (sdcp_device, NULL, NULL, NULL,
+-                                        fpi_device_error_new_msg (FP_DEVICE_ERROR_DATA_INVALID,
+-                                                                  "Device responded with failure "
+-                                                                  "instead of SDCP ConnectResponse"));
+-      return;
+-    }
+-
+-  /* buf len should be at least larger than all required parts (plus a cert) */
+-  if (length_in <= SDCP_RANDOM_SIZE
+-      + SDCP_PUBLIC_KEY_SIZE
+-      + SDCP_PUBLIC_KEY_SIZE
+-      + SDCP_RANDOM_SIZE
+-      + SDCP_SIGNATURE_SIZE
+-      + SDCP_SIGNATURE_SIZE
+-      + SDCP_MAC_SIZE)
++  if (!egis_parse_connect (buffer_in, length_in, &parts))
+     {
+       fpi_sdcp_device_connect_complete (sdcp_device, NULL, NULL, NULL,
+                                         fpi_device_error_new_msg (FP_DEVICE_ERROR_DATA_INVALID,
+-                                                                  "Device SDCP ConnectResponse "
+-                                                                  "was not long enough"));
++                                                                  "Device did not send a valid "
++                                                                  "SDCP ConnectResponse"));
+       return;
+     }
+ 
+-
+-  /*
+-   * Parse ConnectResponse parts; unfortunately these devices return a somewhat
+-   * non-standard ConnectResponse as there are two bytes indicating cert_m's
+-   * length which must be handled.
+-   */
+   claim = g_new0 (FpiSdcpClaim, 1);
+-
+-  /* r_d */
+-  device_random = g_bytes_new (buffer_in + pos, SDCP_RANDOM_SIZE);
+-  pos += SDCP_RANDOM_SIZE;
+-
+-  /* next two bytes are an unsigned short giving the cert_m length */
+-  model_certificate_len = buffer_in[pos] << 8 | buffer_in[pos + 1];
+-  pos += 2;
+-
+-  /* cert_m bytes based on length fetched above */
+-  claim->model_certificate = g_bytes_new (buffer_in + pos, model_certificate_len);
+-  pos += model_certificate_len;
+-
+-  /* pk_d */
+-  claim->device_public_key = g_bytes_new (buffer_in + pos, SDCP_PUBLIC_KEY_SIZE);
+-  pos += SDCP_PUBLIC_KEY_SIZE;
+-
+-  /* pk_f */
+-  claim->firmware_public_key = g_bytes_new (buffer_in + pos, SDCP_PUBLIC_KEY_SIZE);
+-  pos += SDCP_PUBLIC_KEY_SIZE;
+-
+-  /* h_f */
+-  claim->firmware_hash = g_bytes_new (buffer_in + pos, SDCP_MAC_SIZE);
+-  pos += SDCP_MAC_SIZE;
+-
+-  /* s_m */
+-  claim->model_signature = g_bytes_new (buffer_in + pos, SDCP_SIGNATURE_SIZE);
+-  pos += SDCP_SIGNATURE_SIZE;
+-
+-  /* s_d */
+-  claim->device_signature = g_bytes_new (buffer_in + pos, SDCP_SIGNATURE_SIZE);
+-  pos += SDCP_SIGNATURE_SIZE;
+-
+-  /* m */
+-  mac = g_bytes_new (buffer_in + pos, SDCP_MAC_SIZE);
+-  pos += SDCP_MAC_SIZE;
++  device_random = g_bytes_new (buffer_in + parts.random, EGIS_RANDOM_SIZE);
++  claim->model_certificate = g_bytes_new (buffer_in + parts.cert, parts.cert_len);
++  claim->device_public_key = g_bytes_new (buffer_in + parts.device_key, EGIS_KEY_SIZE);
++  claim->firmware_public_key = g_bytes_new (buffer_in + parts.firmware_key, EGIS_KEY_SIZE);
++  claim->firmware_hash = g_bytes_new (buffer_in + parts.firmware_hash, EGIS_HASH_SIZE);
++  claim->model_signature = g_bytes_new (buffer_in + parts.model_signature, EGIS_SIGNATURE_SIZE);
++  claim->device_signature = g_bytes_new (buffer_in + parts.device_signature, EGIS_SIGNATURE_SIZE);
++  mac = g_bytes_new (buffer_in + parts.mac, EGIS_MAC_SIZE);
++
++  /* Only gets used if the claim turns out to be valid */
++  g_free (self->sensor_id);
++  self->sensor_id = g_compute_checksum_for_bytes (G_CHECKSUM_SHA256, claim->device_public_key);
+ 
+   /* Derive SDCP keys and establish secured connection */
+   fpi_sdcp_device_connect_complete (sdcp_device, device_random, claim, mac, error);
+@@ -1541,6 +1298,7 @@ egismoc_connect (FpSdcpDevice *sdcp_device)
+ {
+   fp_dbg ("Connect");
+   FpDevice *device = FP_DEVICE (sdcp_device);
++  FpiDeviceEgisMoc *self = FPI_DEVICE_EGISMOC (device);
+   g_auto(FpiByteWriter) writer = {0};
+   gboolean written = TRUE;
+   g_autoptr(GError) error = NULL;
+@@ -1553,6 +1311,10 @@ egismoc_connect (FpSdcpDevice *sdcp_device)
+   const guchar *host_public_key_ptr;
+   gsize host_public_key_len = 0;
+ 
++  /* Each action starts by connecting, forget about earlier cancellations */
++  g_clear_object (&self->interrupt_cancellable);
++  self->interrupt_cancellable = g_cancellable_new ();
++
+   fpi_sdcp_device_get_connect_data (sdcp_device, &host_random, &host_public_key);
+   if (!host_random || !host_public_key)
+     {
+@@ -1603,8 +1365,6 @@ egismoc_dev_init_done (FpiSsm   *ssm,
+                        FpDevice *device,
+                        GError   *error)
+ {
+-  FpiDeviceEgisMoc *self = FPI_DEVICE_EGISMOC (device);
+-
+   if (error)
+     {
+       g_usb_device_release_interface (
+@@ -1615,8 +1375,6 @@ egismoc_dev_init_done (FpiSsm   *ssm,
+ 
+   egismoc_task_ssm_done (ssm, device, NULL);
+   fpi_sdcp_device_open_complete (FP_SDCP_DEVICE (device), NULL);
+-
+-  self->dev_init_done = TRUE;
+ }
+ 
+ static void
+@@ -1628,9 +1386,6 @@ egismoc_fw_version_cb (FpDevice *device,
+   fp_dbg ("Firmware version callback");
+   FpiDeviceEgisMoc *self = FPI_DEVICE_EGISMOC (device);
+   g_autofree gchar *fw_version = NULL;
+-  gsize prefix_length;
+-  guchar *fw_version_start;
+-  gsize fw_version_length;
+ 
+   if (error)
+     {
+@@ -1638,11 +1393,7 @@ egismoc_fw_version_cb (FpDevice *device,
+       return;
+     }
+ 
+-  /* Check that the read payload indicates "success" */
+-  if (!egismoc_validate_response_suffix (buffer_in,
+-                                         length_in,
+-                                         rsp_fw_version_suffix,
+-                                         rsp_fw_version_suffix_len))
++  if (egis_status (buffer_in, length_in) != EGIS_STATUS_OK)
+     {
+       fpi_ssm_mark_failed (self->task_ssm,
+                            fpi_device_error_new_msg (FP_DEVICE_ERROR_PROTO,
+@@ -1651,16 +1402,8 @@ egismoc_fw_version_cb (FpDevice *device,
+       return;
+     }
+ 
+-  /*
+-   * FW Version is 12 bytes: a carriage return (0x0d) plus the version string
+-   * itself. Always skip [the read prefix] + [2 * check bytes] + [3 * 0x00] that
+-   * come with every payload Then we will also skip the carriage return and take
+-   * all but the last 2 bytes as the FW Version
+-   */
+-  prefix_length = egismoc_read_prefix_len + 2 + 3 + 1;
+-  fw_version_start = buffer_in + prefix_length;
+-  fw_version_length = length_in - prefix_length - rsp_fw_version_suffix_len;
+-  fw_version = g_strndup ((gchar *) fw_version_start, fw_version_length);
++  fw_version = g_strndup ((gchar *) buffer_in + EGIS_HEADER,
++                          length_in - EGIS_HEADER - EGIS_STATUS_SIZE);
+ 
+   fp_info ("Device firmware version is %s", fw_version);
+ 
+@@ -1741,8 +1484,6 @@ egismoc_open (FpSdcpDevice *sdcp_device)
+   FpDevice *device = FP_DEVICE (sdcp_device);
+   GError *error = NULL;
+ 
+-  self->interrupt_cancellable = g_cancellable_new ();
+-
+   if (!g_usb_device_reset (fpi_device_get_usb_device (device), &error))
+     {
+       fpi_sdcp_device_open_complete (sdcp_device, error);
+@@ -1756,18 +1497,16 @@ egismoc_open (FpSdcpDevice *sdcp_device)
+       return;
+     }
+ 
+-  if (self->dev_init_done)
+-    {
+-      fpi_sdcp_device_open_complete (FP_SDCP_DEVICE (device), NULL);
+-    }
+-  else
+-    {
+-      g_assert (self->task_ssm == NULL);
+-      self->task_ssm = fpi_ssm_new (device, egismoc_dev_init_handler, DEV_INIT_STATES);
+-      fpi_ssm_start (self->task_ssm, egismoc_dev_init_done);
+-    }
++  /* Do this each time, the sensor may have lost power since the last one */
++  g_assert (self->task_ssm == NULL);
++  self->task_ssm = fpi_ssm_new (device, egismoc_dev_init_handler, DEV_INIT_STATES);
++  fpi_ssm_start (self->task_ssm, egismoc_dev_init_done);
+ }
+ 
++/*
++ * Waiting for a finger is what takes time, so that is what gets interrupted. The
++ * task then fails and completes the action just as for any other error.
++ */
+ static void
+ egismoc_cancel (FpDevice *device)
+ {
+@@ -1775,23 +1514,6 @@ egismoc_cancel (FpDevice *device)
+   FpiDeviceEgisMoc *self = FPI_DEVICE_EGISMOC (device);
+ 
+   g_cancellable_cancel (self->interrupt_cancellable);
+-  g_clear_object (&self->interrupt_cancellable);
+-  self->interrupt_cancellable = g_cancellable_new ();
+-
+-  /* Terminate ongoing action if cancel is called */
+-  if (self->task_ssm)
+-    fpi_ssm_mark_failed (self->task_ssm, fpi_device_error_new_msg (FP_DEVICE_ERROR_GENERAL,
+-                                                                   "Operation was cancelled"));
+-}
+-
+-static void
+-egismoc_suspend (FpDevice *device)
+-{
+-  fp_dbg ("Suspend");
+-
+-  egismoc_cancel (device);
+-  g_cancellable_cancel (fpi_device_get_cancellable (device));
+-  fpi_device_suspend_complete (device, NULL);
+ }
+ 
+ static void
+@@ -1801,8 +1523,8 @@ egismoc_close (FpDevice *device)
+   FpiDeviceEgisMoc *self = FPI_DEVICE_EGISMOC (device);
+   GError *error = NULL;
+ 
+-  egismoc_cancel (device);
+   g_clear_object (&self->interrupt_cancellable);
++  g_clear_pointer (&self->sensor_id, g_free);
+ 
+   g_usb_device_release_interface (fpi_device_get_usb_device (device),
+                                   0, 0, &error);
+@@ -1907,7 +1629,7 @@ fpi_device_egismoc_class_init (FpiDeviceEgisMocClass *klass)
+ 
+   dev_class->probe = egismoc_probe;
+   dev_class->cancel = egismoc_cancel;
+-  dev_class->suspend = egismoc_suspend;
++  /* No suspend(): libfprint then cancels the action, and it can start anew */
+   dev_class->close = egismoc_close;
+   dev_class->delete = egismoc_delete;
+   dev_class->clear_storage = egismoc_clear_storage;
+@@ -1917,4 +1639,5 @@ fpi_device_egismoc_class_init (FpiDeviceEgisMocClass *klass)
+ 
+   sdcp_dev_class->ignore_device_certificate = FALSE;
+   sdcp_dev_class->ignore_device_signatures = FALSE;
++  sdcp_dev_class->connect_per_action = TRUE;
+ }
+diff --git a/libfprint/drivers/egismoc/egismoc.h b/libfprint/drivers/egismoc/egismoc.h
+index 06f74102..f153e6bf 100644
+--- a/libfprint/drivers/egismoc/egismoc.h
++++ b/libfprint/drivers/egismoc/egismoc.h
+@@ -42,127 +42,77 @@ G_DECLARE_FINAL_TYPE (FpiDeviceEgisMoc, fpi_device_egismoc, FPI, DEVICE_EGISMOC,
+ #define EGISMOC_USB_CONTROL_TIMEOUT 5000
+ #define EGISMOC_USB_SEND_TIMEOUT 5000
+ #define EGISMOC_USB_RECV_TIMEOUT 5000
+-#define EGISMOC_USB_INTERRUPT_TIMEOUT 60000
++/* Wait for a finger until cancelled, clients have their own idea of a timeout */
++#define EGISMOC_USB_INTERRUPT_TIMEOUT 0
+ 
+ #define EGISMOC_USB_IN_RECV_LENGTH 4096
+ #define EGISMOC_USB_INTERRUPT_IN_RECV_LENGTH 64
+ 
+ #define EGISMOC_MAX_ENROLL_STAGES_DEFAULT 10
+-#define EGISMOC_MAX_ENROLL_NUM 10
+-#define EGISMOC_FINGER_ON_SENSOR_TIMEOUT_USEC (10 * G_USEC_PER_SEC)
+-
+-#define EGISMOC_CONNECT_RESPONSE_PREFIX_SIZE 15
+-#define EGISMOC_IDENTIFY_RESPONSE_PREFIX_SIZE 14
+-#define EGISMOC_ENROLL_STARTING_RESPONSE_PREFIX_SIZE 14
+-#define EGISMOC_LIST_RESPONSE_PREFIX_SIZE 14
+-#define EGISMOC_LIST_RESPONSE_SUFFIX_SIZE 2
+-
+-/* standard prefixes for all read/writes */
+-
+-static guchar egismoc_write_prefix[] = {'E', 'G', 'I', 'S', 0x00, 0x00, 0x00, 0x01};
+-static gsize egismoc_write_prefix_len = sizeof (egismoc_write_prefix) / sizeof (egismoc_write_prefix[0]);
+-
+-static guchar egismoc_read_prefix[] = {'S', 'I', 'G', 'E', 0x00, 0x00, 0x00, 0x01};
+-static gsize egismoc_read_prefix_len = sizeof (egismoc_read_prefix) / sizeof (egismoc_read_prefix[0]);
+-
++/*
++ * The description of our prints: one of these, followed by the ID of the sensor. See
++ * egis_delete_policy() and egismoc_is_foreign_sensor().
++ */
++#define EGISMOC_OWNER_HOST "egismoc:owned:"
++#define EGISMOC_OWNER_SHARED "egismoc:shared:"
+ 
+-/* hard-coded command payloads */
++/* hard-coded command payloads, egis_seal() adds the header */
+ 
+-static guchar cmd_fw_version[] = {0x00, 0x00, 0x00, 0x07, 0x50, 0x7f, 0x00, 0x00, 0x00, 0x00, 0x0c};
++static guchar cmd_fw_version[] = {0x50, 0x7f, 0x00, 0x00, 0x00, 0x00, 0x0c};
+ static gsize cmd_fw_version_len = sizeof (cmd_fw_version) / sizeof (cmd_fw_version[0]);
+-static guchar rsp_fw_version_suffix[] = {0x90, 0x00};
+-static gsize rsp_fw_version_suffix_len = sizeof (rsp_fw_version_suffix) / sizeof (rsp_fw_version_suffix[0]);
+-
+-static guchar rsp_sensor_has_finger_suffix[] = {0x90, 0x00, 0x90, 0x00};
+-static gsize rsp_sensor_has_finger_suffix_len = sizeof (rsp_sensor_has_finger_suffix) / sizeof (rsp_sensor_has_finger_suffix[0]);
+ 
+-static guchar cmd_list[] = {0x00, 0x00, 0x00, 0x07, 0x50, 0x19, 0x04, 0x00, 0x00, 0x01, 0x40};
++static guchar cmd_list[] = {0x50, 0x19, 0x04, 0x00, 0x00, 0x01, 0x40};
+ static gsize cmd_list_len = sizeof (cmd_list) / sizeof (cmd_list[0]);
+ 
+-static guchar cmd_sensor_reset[] = {0x00, 0x00, 0x00, 0x04, 0x50, 0x1a, 0x00, 0x00};
++static guchar cmd_sensor_reset[] = {0x50, 0x1a, 0x00, 0x00};
+ static gsize cmd_sensor_reset_len = sizeof (cmd_sensor_reset) / sizeof (cmd_sensor_reset[0]);
+ 
+-static guchar cmd_sensor_check[] = {0x00, 0x00, 0x00, 0x04, 0x50, 0x17, 0x02, 0x00};
++static guchar cmd_sensor_check[] = {0x50, 0x17, 0x02, 0x00};
+ static gsize cmd_sensor_check_len = sizeof (cmd_sensor_check) / sizeof (cmd_sensor_check[0]);
+ 
+-static guchar cmd_sensor_identify[] = {0x00, 0x00, 0x00, 0x04, 0x50, 0x17, 0x01, 0x01};
++static guchar cmd_sensor_identify[] = {0x50, 0x17, 0x01, 0x01};
+ static gsize cmd_sensor_identify_len = sizeof (cmd_sensor_identify) / sizeof (cmd_sensor_identify[0]);
+-static guchar rsp_identify_match_suffix[] = {0x90, 0x00};
+-static gsize rsp_identify_match_suffix_len = sizeof (rsp_identify_match_suffix) / sizeof (rsp_identify_match_suffix[0]);
+-static guchar rsp_identify_notmatch_suffix[] = {0x90, 0x04};
+-static gsize rsp_identify_notmatch_suffix_len = sizeof (rsp_identify_notmatch_suffix) / sizeof (rsp_identify_notmatch_suffix[0]);
+ 
+-static guchar cmd_sensor_enroll[] = {0x00, 0x00, 0x00, 0x04, 0x50, 0x17, 0x01, 0x00};
++static guchar cmd_sensor_enroll[] = {0x50, 0x17, 0x01, 0x00};
+ static gsize cmd_sensor_enroll_len = sizeof (cmd_sensor_enroll) / sizeof (cmd_sensor_enroll[0]);
+ 
+-static guchar cmd_enroll_starting[] = {0x00, 0x00, 0x00, 0x07, 0x50, 0x16, 0x01, 0x00, 0x00, 0x00, 0x20};
++static guchar cmd_enroll_starting[] = {0x50, 0x16, 0x01, 0x00, 0x00, 0x00, 0x20};
+ static gsize cmd_enroll_starting_len = sizeof (cmd_enroll_starting) / sizeof (cmd_enroll_starting[0]);
+-static guchar rsp_enroll_starting_suffix[] = {0x90, 0x00};
+-static gsize rsp_enroll_starting_suffix_len = sizeof (rsp_enroll_starting_suffix) / sizeof (rsp_enroll_starting_suffix[0]);
+ 
+-static guchar cmd_sensor_start_capture[] = {0x00, 0x00, 0x00, 0x04, 0x50, 0x16, 0x02, 0x01};
++static guchar cmd_sensor_start_capture[] = {0x50, 0x16, 0x02, 0x01};
+ static gsize cmd_sensor_start_capture_len = sizeof (cmd_sensor_start_capture) / sizeof (cmd_sensor_start_capture[0]);
+ 
+-static guchar cmd_capture_post_wait_finger[] = {0x00, 0x00, 0x00, 0x07, 0x50, 0x7a, 0x00, 0x00, 0x00, 0x00, 0x80};
++static guchar cmd_capture_post_wait_finger[] = {0x50, 0x7a, 0x00, 0x00, 0x00, 0x00, 0x80};
+ static gsize cmd_capture_post_wait_finger_len = sizeof (cmd_capture_post_wait_finger) / sizeof (cmd_capture_post_wait_finger[0]);
+ 
+-static guchar cmd_read_capture[] = {0x00, 0x00, 0x00, 0x07, 0x50, 0x16, 0x02, 0x02, 0x00, 0x00, 0x02};
++static guchar cmd_read_capture[] = {0x50, 0x16, 0x02, 0x02, 0x00, 0x00, 0x02};
+ static gsize cmd_read_capture_len = sizeof (cmd_read_capture) / sizeof (cmd_read_capture[0]);
+-static guchar rsp_read_success_suffix[] = {0x90, 0x00};
+-static gsize rsp_read_success_suffix_len = sizeof (rsp_read_success_suffix) / sizeof (rsp_read_success_suffix[0]);
+-static guchar rsp_read_offcenter_suffix[] = {0x64, 0x91};
+-static gsize rsp_read_offcenter_suffix_len = sizeof (rsp_read_offcenter_suffix) / sizeof (rsp_read_offcenter_suffix[0]);
+-static guchar rsp_read_dirty_prefix[] = {0x00, 0x00, 0x00, 0x02, 0x64};
+-static gsize rsp_read_dirty_prefix_len = sizeof (rsp_read_dirty_prefix) / sizeof (rsp_read_dirty_prefix[0]);
+-
+-static guchar cmd_commit_starting[] = {0x00, 0x00, 0x00, 0x07, 0x50, 0x16, 0x05, 0x00, 0x00, 0x00, 0x20};
+-static gsize cmd_commit_starting_len = sizeof (cmd_commit_starting) / sizeof (cmd_commit_starting[0]);
+-static guchar rsp_commit_success_suffix[] = {0x90, 0x00};
+-static gsize rsp_commit_success_suffix_len = sizeof (rsp_commit_success_suffix) / sizeof (rsp_commit_success_suffix[0]);
+ 
++static guchar cmd_commit_starting[] = {0x50, 0x16, 0x05, 0x00, 0x00, 0x00, 0x20};
++static gsize cmd_commit_starting_len = sizeof (cmd_commit_starting) / sizeof (cmd_commit_starting[0]);
+ 
+ /* commands which exist on the device but are currently not used */
+ /*
+-   static guchar cmd_sensor_cancel[] = {0x00, 0x00, 0x00, 0x04, 0x50, 0x16, 0x04, 0x00};
++   static guchar cmd_sensor_cancel[] = {0x50, 0x16, 0x04, 0x00};
+    static gsize cmd_sensor_cancel_len = sizeof(cmd_sensor_cancel) / sizeof(cmd_sensor_cancel[0]);
+ 
+-   static guchar cmd_sensor_verify[] = {0x00, 0x00, 0x00, 0x04, 0x50, 0x04, 0x01, 0x00};
++   static guchar cmd_sensor_verify[] = {0x50, 0x04, 0x01, 0x00};
+    static gsize cmd_sensor_verify_len = sizeof(cmd_sensor_verify) / sizeof(cmd_sensor_verify[0]);
+ 
+-   static guchar cmd_read_verify[] = {0x00, 0x00, 0x00, 0x04, 0x50, 0x04, 0x02, 0x00};
++   static guchar cmd_read_verify[] = {0x50, 0x04, 0x02, 0x00};
+    static gsize cmd_read_verify_len = sizeof(cmd_read_verify) / sizeof(cmd_read_verify[0]);
+  */
+ 
+-
+ /* prefixes/suffixes and other things for dynamically created command payloads */
+ 
+-#define EGISMOC_CHECK_BYTES_LENGTH 2
+-
+-static guchar cmd_sdcp_connect_prefix[] = {0x00, 0x00, 0x00, 0x6b, 0x50, 0x57, 0x01, 0x00, 0x00, 0x00, 0x62, 0x20};
++static guchar cmd_sdcp_connect_prefix[] = {0x50, 0x57, 0x01, 0x00, 0x00, 0x00, 0x62, 0x20};
+ static gsize cmd_sdcp_connect_prefix_len = sizeof (cmd_sdcp_connect_prefix) / sizeof (cmd_sdcp_connect_prefix[0]);
+ static guchar cmd_sdcp_connect_suffix[] = {0x00, 0x00};
+ static gsize cmd_sdcp_connect_suffix_len = sizeof (cmd_sdcp_connect_suffix) / sizeof (cmd_sdcp_connect_suffix[0]);
+-static guchar rsp_sdcp_connect_success_suffix[] = {0x90, 0x00};
+-static gsize rsp_sdcp_connect_success_suffix_len = sizeof (rsp_sdcp_connect_success_suffix) / sizeof (rsp_sdcp_connect_success_suffix[0]);
+ 
+-static guchar cmd_new_print_prefix[] = {0x00, 0x00, 0x00, 0x27, 0x50, 0x16, 0x03, 0x00, 0x00, 0x00, 0x20};
++static guchar cmd_new_print_prefix[] = {0x50, 0x16, 0x03, 0x00, 0x00, 0x00, 0x20};
+ static gsize cmd_new_print_prefix_len = sizeof (cmd_new_print_prefix) / sizeof (cmd_new_print_prefix[0]);
+ 
+-static guchar cmd_delete_prefix[] = {0x50, 0x18, 0x04, 0x00, 0x00};
+-static gsize cmd_delete_prefix_len = sizeof (cmd_delete_prefix) / sizeof (cmd_delete_prefix[0]);
+-static guchar rsp_delete_success_prefix[] = {0x00, 0x00, 0x00, 0x02, 0x90, 0x00};
+-static gsize rsp_delete_success_prefix_len = sizeof (rsp_delete_success_prefix) / sizeof (rsp_delete_success_prefix[0]);
+-
+-static guchar cmd_check_prefix_type1[] = {0x50, 0x17, 0x03, 0x00, 0x00};
+-static gsize cmd_check_prefix_type1_len = sizeof (cmd_check_prefix_type1) / sizeof (cmd_check_prefix_type1[0]);
+-static guchar cmd_check_prefix_type2[] = {0x50, 0x17, 0x03, 0x80, 0x00};
+-static gsize cmd_check_prefix_type2_len = sizeof (cmd_check_prefix_type2) / sizeof (cmd_check_prefix_type2[0]);
+-static guchar cmd_check_suffix[] = {0x00, 0x40};
+-static gsize cmd_check_suffix_len = sizeof (cmd_check_suffix) / sizeof (cmd_check_suffix[0]);
+-static guchar rsp_check_not_yet_enrolled_suffix[] = {0x90, 0x04};
+-static gsize rsp_check_not_yet_enrolled_suffix_len = sizeof (rsp_check_not_yet_enrolled_suffix) / sizeof (rsp_check_not_yet_enrolled_suffix[0]);
+-
+-
+ /* SSM task states and various status enums */
+ 
+ typedef enum {
+diff --git a/tests/egismoc/custom.pcapng b/tests/egismoc/custom.pcapng
+index c435cb849311a9b8d8cfd032d7325cb703d7a8b1..4ad278918867b66a074a937f8e45ad67a67ede2f 100644
+GIT binary patch
+delta 1467
+zcmZqJ&U&MheM5;X{~ZPhIBCPiaKdu!<k$Q+nL+e%fmkrDE(oSKw+sGc+1wyIVX^?S
+z4h#G4gOlIz-(UeVP6)(67#e~Q#^w&eA1s??HkNRs=*qgV2%-zj0O<lVK)OH-ur6jG
+zYqI>tQi#+7d5OszHoAa0lN2N-3v6-$D+u4z3sG=EL1NP82(Vc6=2$Sjdvok$ojp90
+zRkoyn`Q2Lz!Sw$v5c&A6AbH-&C$}bp#r3yA#QV3+h48mS)SsUzIeE`^h<&%GN=}y9
+z;Q}_-Wtza`njIlvwU>8nh3J_CQp+)U%}yH#e-=nR$7G&e5We@WwGi>^l9S&6#btH}
+zfcg2mA$FhNeQ-3Sz#%dkQln`KR0IrU?vuR+EvLW?P&ox=fXXQl15&!p*@ITPEu6Fk
+sQo4Z|AYEVvNEe6!EfY`7KrIvVC!T`n0y99mzzmQs5Cfv?z~uw&06oH=p8x;=
+
+delta 57
+zcmcc7$=<M?bwi2l<P2S&%@QgTCW9G1`%1VcKiJB%{fGo3lyygoaRxU?a=U~r<AHVn
+Ds`wWG
+
+diff --git a/tests/egismoc/custom.py b/tests/egismoc/custom.py
+index 3a662380..bc39eadf 100755
+--- a/tests/egismoc/custom.py
++++ b/tests/egismoc/custom.py
+@@ -80,9 +80,19 @@ assert d.get_finger_status() == FPrint.FingerStatusFlags.NONE
+ print("verify done")
+ assert verify_res == True
+ 
++print("verifying a print of another sensor which has the same ID")
++owner, sensor = p1.props.description.rsplit(":", 1)
++for description in (owner + ":" + "0" * len(sensor), owner + ":", sensor, None):
++    foreign = FPrint.Print.deserialize(p1.serialize())
++    foreign.props.description = description
++    assert foreign.equal(p1)
++    verify_res, verify_print = d.verify_sync(foreign)
++    assert verify_res == False
++print("verify done")
++
+ identified = False
+ deserialized_prints = []
+-for p in stored:
++for p in [p1]:
+     deserialized_prints.append(FPrint.Print.deserialize(p.serialize()))
+     assert deserialized_prints[-1].equal(p)
+ del stored
+@@ -98,13 +108,12 @@ print("try to enroll duplicate")
+ template = FPrint.Print.new(d)
+ template.set_finger(FPrint.Finger.RIGHT_INDEX)
+ assert d.get_finger_status() == FPrint.FingerStatusFlags.NONE
+-try:
+-    d.enroll_sync(template, None, enroll_progress, None)
+-except GLib.Error as error:
+-    assert error.matches(FPrint.DeviceError.quark(),
+-                         FPrint.DeviceError.DATA_DUPLICATE)
+-except Exception as exc:
+-    raise
++# the sensor proves that it knows this finger, so its print is used
++shared = d.enroll_sync(template, None, enroll_progress, None)
++assert shared.equal(p1)
++owner, sensor = shared.props.description.rsplit(":", 1)
++assert owner == "egismoc:shared"
++assert p1.props.description == "egismoc:owned:" + sensor
+ assert d.get_finger_status() == FPrint.FingerStatusFlags.NONE
+ print("duplicate enroll attempt done")
+ 
+diff --git a/tests/meson.build b/tests/meson.build
+index 986044d5..197d141e 100644
+--- a/tests/meson.build
++++ b/tests/meson.build
+@@ -3,6 +3,9 @@ envs = environment()
+ envs.set('G_DEBUG', 'fatal-warnings')
+ envs.set('G_MESSAGES_DEBUG', 'all')
+ 
++# Only acceptable as there is no real device: this erases all of its prints
++envs.set('EGISMOC_ALLOW_CLEAR_STORAGE', '1')
++
+ # Setup paths
+ envs.set('MESON_SOURCE_ROOT', meson.project_source_root())
+ envs.set('MESON_BUILD_ROOT', meson.project_build_root())
+-- 
+2.43.0
+

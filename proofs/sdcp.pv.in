@@ -1,0 +1,126 @@
+(*
+ * Symbolic model of how the driver uses SDCP, for ProVerif 2.05.
+ *
+ * The attacker owns the wire (channel c): they read, drop, replay and forge every
+ * message between host and sensor, open any number of sessions with the genuine
+ * sensor, and know every public value, including all enrollment IDs. They also own
+ * genuine sensors of the same model, which match whatever ID they like. Cryptographic
+ * primitives are assumed to be perfect. See proofs/README.md for what this means.
+ *
+ * Preprocessed with cpp, the switches turn the design into a broken one:
+ *   NO_SIGNATURES   the claim is not verified
+ *   NO_PINNING      prints are not bound to the sensor that enrolled them
+ *   REUSE_SESSION   several identify actions share one connection
+ *)
+free c: channel.
+
+type exponent.
+type element.
+type skey.
+type pkey.
+type label.
+
+(* Diffie-Hellman *)
+const g: element.
+fun exp(element, exponent): element.
+equation forall x: exponent, y: exponent; exp(exp(g, x), y) = exp(exp(g, y), x).
+
+(* ECDSA, without the message being recoverable *)
+fun pk(skey): pkey.
+fun sign(bitstring, skey): bitstring.
+fun verify(bitstring, bitstring, pkey): bool
+  reduc forall m: bitstring, k: skey; verify(sign(m, k), m, pk(k)) = true.
+
+(* SP 800-108 key derivation, HMAC and SHA256 *)
+fun master(element, bitstring, bitstring): bitstring.
+fun application(bitstring): bitstring.
+fun hash(bitstring): bitstring.
+fun mac(bitstring, label, bitstring, bitstring): bitstring.
+const connect, identify: label.
+const c001, zero: bitstring.
+
+fun key2bs(pkey): bitstring [data, typeConverter].
+
+(* host_random identifies the connection *)
+event DeviceMatch(bitstring, bitstring).
+event HostAccept(bitstring, bitstring).
+
+(* Q1: whenever the host accepts a finger, the owner's sensor has matched that very
+ *     template, in that very connection, and once for each time that it is accepted *)
+query r: bitstring, id: bitstring;
+  inj-event(HostAccept(r, id)) ==> inj-event(DeviceMatch(r, id)).
+
+(* Q2: the same but permitting replays *)
+query r: bitstring, id: bitstring;
+  event(HostAccept(r, id)) ==> event(DeviceMatch(r, id)).
+
+(* Q3: sanity check, has to be false: the host does accept at times *)
+query r: bitstring, id: bitstring; event(HostAccept(r, id)).
+
+let Accept(s: bitstring, r_h: bitstring) =
+  in(c, (id: bitstring, m: bitstring));
+  if m = mac(s, identify, zero, id) then
+  event HostAccept(r_h, id).
+
+let Host(pk_ca: pkey, enrolled_with: pkey) =
+  new a: exponent;
+  new r_h: bitstring;
+  out(c, (r_h, exp(g, a)));
+  in(c, (r_d: bitstring, pk_m: pkey, cert: bitstring, pk_d: pkey, pk_f: element,
+         h_f: bitstring, s_m: bitstring, s_d: bitstring, m: bitstring));
+  let s = application(master(exp(pk_f, a), r_h, r_d)) in
+  if m = mac(s, connect, hash((pk_m, cert, pk_d, pk_f, h_f, s_m, s_d)), zero) then
+#ifndef NO_SIGNATURES
+  if verify(cert, key2bs(pk_m), pk_ca) = true then
+  if verify(s_m, key2bs(pk_d), pk_m) = true then
+  if verify(s_d, (c001, h_f, pk_f), pk_d) = true then
+#endif
+#ifndef NO_PINNING
+  if pk_d = enrolled_with then
+#endif
+#ifdef REUSE_SESSION
+  !Accept(s, r_h).
+#else
+  Accept(s, r_h).
+#endif
+
+let Sensor(pk_m: pkey, cert: bitstring, pk_d: pkey, f: exponent, h_f: bitstring,
+           s_m: bitstring, s_d: bitstring, finger: channel) =
+  in(c, (r_h: bitstring, pk_h: element));
+  new r_d: bitstring;
+  let pk_f = exp(g, f) in
+  let s = application(master(exp(pk_h, f), r_h, r_d)) in
+  out(c, (r_d, pk_m, cert, pk_d, pk_f, h_f, s_m, s_d,
+          mac(s, connect, hash((pk_m, cert, pk_d, pk_f, h_f, s_m, s_d)), zero)));
+  !(in(finger, id: bitstring);
+    event DeviceMatch(r_h, id);
+    out(c, (id, mac(s, identify, zero, id)))).
+
+(* The same firmware, but it is the attacker who touches it *)
+let AttackersSensor(pk_m: pkey, cert: bitstring, pk_d: pkey, f: exponent, h_f: bitstring,
+                    s_m: bitstring, s_d: bitstring) =
+  in(c, (r_h: bitstring, pk_h: element));
+  new r_d: bitstring;
+  let pk_f = exp(g, f) in
+  let s = application(master(exp(pk_h, f), r_h, r_d)) in
+  out(c, (r_d, pk_m, cert, pk_d, pk_f, h_f, s_m, s_d,
+          mac(s, connect, hash((pk_m, cert, pk_d, pk_f, h_f, s_m, s_d)), zero)));
+  !(in(c, id: bitstring);
+    out(c, (id, mac(s, identify, zero, id)))).
+
+process
+  new ca: skey; out(c, pk(ca));
+  new sk_m: skey;
+  let cert = sign(key2bs(pk(sk_m)), ca) in
+  (* the owner touches the sensor now and then; attackers can not do that *)
+  new finger: channel;
+  new sk_d: skey; new f: exponent; new h_f: bitstring;
+  let s_m = sign(key2bs(pk(sk_d)), sk_m) in
+  let s_d = sign((c001, h_f, exp(g, f)), sk_d) in
+  ( !Host(pk(ca), pk(sk_d))
+  | !Sensor(pk(sk_m), cert, pk(sk_d), f, h_f, s_m, s_d, finger)
+  | !(new sk_a: skey; new fa: exponent; new h_a: bitstring;
+      let s_ma = sign(key2bs(pk(sk_a)), sk_m) in
+      let s_da = sign((c001, h_a, exp(g, fa)), sk_a) in
+      !AttackersSensor(pk(sk_m), cert, pk(sk_a), fa, h_a, s_ma, s_da))
+  | !(new id: bitstring; out(c, id); !out(finger, id)) )

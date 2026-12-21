@@ -1,0 +1,321 @@
+#!/usr/bin/python3
+"""sigil: enroll, check and diagnose fingerprints through fprintd."""
+import argparse
+import getpass
+import os
+import subprocess
+import sys
+import time
+
+from gi.repository import Gio, GLib
+
+BUS = "net.reactivated.Fprint"
+DEVICE = BUS + ".Device"
+LIBRARY = "/opt/sigil/lib/libfprint-2.so.2"
+SENSOR = ("1c7a", "0584")
+FINGERS = [f"{side}-{name}" for side in ("right", "left")
+           for name in ("index-finger", "thumb", "middle-finger", "ring-finger", "little-finger")]
+
+HINTS = {
+    "retry-scan": "Not quite, touch again",
+    "swipe-too-short": "Too short, hold a little longer",
+    "finger-not-centered": "Move your finger to the center",
+    "remove-and-retry": "Lift your finger and touch again",
+    "duplicate": "This finger is already enrolled",
+    "data-full": "The sensor has no room left. Delete a finger here or in Windows",
+    "no-match": "That finger does not match",
+    "match": "It is you",
+    "completed": "Done, this finger can be used now",
+    "stage-passed": "Good, lift and touch again",
+    "disconnected": "The sensor went away",
+}
+
+PRINT = r'''
+        .-""""""-.
+     .-'  .---.   '-.
+   .'  .-'     '-.   '.
+  /  .'  .---.    '.   \
+ /  /  .' .-. '.    \   \
+ | |  /  /   \  \    |  |
+ | |  |  | .  |  |   |  |
+ | |  |  | |  |  |   |  |
+ | |  |  | |  |  |   |  |
+  \|  |  | |  |  |   | /
+   |  |  | '  /  /  / /
+    \  \  '--'  /  /.'
+     '. '-.___.'  .'
+       '-._____.-'
+'''.strip("\n").split("\n")
+
+
+def color(code, text):
+    return text if not sys.stdout.isatty() or "NO_COLOR" in os.environ else f"\033[{code}m{text}\033[0m"
+
+
+def good(text):
+    return color("38;5;79", text)
+
+
+def bad(text):
+    return color("38;5;203", text)
+
+
+def dim(text):
+    return color("38;5;242", text)
+
+
+class Failure(Exception):
+    pass
+
+
+def draw(done, total, message, first=False):
+    """The print fills from the bottom up as the sensor learns it."""
+    if not sys.stdout.isatty():
+        print(f"{done}/{total} {message}", flush=True)
+        return
+    if not first:
+        sys.stdout.write(f"\033[{len(PRINT) + 3}A")
+    lit = round(len(PRINT) * done / total) if total else 0
+    for row, line in enumerate(PRINT):
+        on = row >= len(PRINT) - lit
+        print("\033[2K     " + (good if on else dim)(line))
+    bar = round(24 * done / total) if total else 0
+    print("\033[2K")
+    print("\033[2K     " + good("━" * bar) + dim("━" * (24 - bar)))
+    print("\033[2K     " + message, flush=True)
+
+
+class Sensor:
+    """A claimed device of fprintd."""
+
+    def __init__(self, user):
+        self.user = user
+        self.bus = Gio.bus_get_sync(Gio.BusType.SYSTEM)
+        try:
+            self.path = self.bus.call_sync(
+                BUS, "/net/reactivated/Fprint/Manager", BUS + ".Manager", "GetDefaultDevice",
+                None, None, Gio.DBusCallFlags.NONE, -1, None).unpack()[0]
+        except GLib.Error as error:
+            raise Failure("No fingerprint sensor available. Run: sigil doctor") from error
+
+    def call(self, method, args=None):
+        try:
+            return self.bus.call_sync(BUS, self.path, DEVICE, method, args, None,
+                                      Gio.DBusCallFlags.ALLOW_INTERACTIVE_AUTHORIZATION,
+                                      -1, None).unpack()
+        except GLib.Error as error:
+            name = Gio.DBusError.get_remote_error(error) or ""
+            if name.endswith("NoEnrolledPrints"):
+                raise Failure(f"No finger is enrolled for {self.user or 'you'}. "
+                              "Run: sigil enroll") from error
+            Gio.DBusError.strip_remote_error(error)
+            raise Failure(error.message) from error
+
+    def property(self, name):
+        return self.bus.call_sync(
+            BUS, self.path, "org.freedesktop.DBus.Properties", "Get",
+            GLib.Variant("(ss)", (DEVICE, name)), None, Gio.DBusCallFlags.NONE,
+            -1, None).unpack()[0]
+
+    def __enter__(self):
+        self.call("Claim", GLib.Variant("(s)", (self.user,)))
+        return self
+
+    def __exit__(self, *_):
+        try:
+            self.call("Release")
+        except Failure:
+            pass  # fprintd also releases it when we disconnect
+
+    def fingers(self):
+        try:
+            return self.call("ListEnrolledFingers", GLib.Variant("(s)", (self.user,)))[0]
+        except Failure as failure:
+            if "No finger is enrolled" in str(failure):
+                return []
+            raise
+
+    def run(self, start, stop, args, signal, on_status):
+        """Start an action and handle its status signals until it is done."""
+        loop = GLib.MainLoop()
+        result = []
+
+        def received(_bus, _sender, _path, _interface, _signal, parameters):
+            status, done = parameters.unpack()
+            on_status(status)
+            if done:
+                result.append(status)
+                loop.quit()
+
+        def vanished(*_):
+            result.append("disconnected")
+            loop.quit()
+
+        subscription = self.bus.signal_subscribe(
+            BUS, DEVICE, signal, self.path, None, Gio.DBusSignalFlags.NONE, received)
+        watch = Gio.bus_watch_name_on_connection(
+            self.bus, BUS, Gio.BusNameWatcherFlags.NONE, None, vanished)
+        try:
+            self.call(start, args)
+            loop.run()
+        finally:
+            self.bus.signal_unsubscribe(subscription)
+            Gio.bus_unwatch_name(watch)
+            if result != ["disconnected"]:
+                try:
+                    self.call(stop)
+                except Failure:
+                    pass
+        return result[0]
+
+
+def hint(status):
+    for key, text in HINTS.items():
+        if status.endswith(key):
+            return text
+    return "The sensor reported: " + status
+
+
+def enroll(args):
+    with Sensor(args.user) as sensor:
+        total = max(sensor.property("num-enroll-stages"), 1)
+        done = 0
+        draw(0, total, f"Touch the sensor with your {args.finger.replace('-', ' ')}", True)
+
+        def progress(status):
+            nonlocal done
+            if status == "enroll-stage-passed":
+                done = min(done + 1, total)
+            elif status == "enroll-completed":
+                done = total
+            draw(done, total, hint(status))
+
+        status = sensor.run("EnrollStart", "EnrollStop", GLib.Variant("(s)", (args.finger,)),
+                            "EnrollStatus", progress)
+    return 0 if status == "enroll-completed" else 1
+
+
+def verify(args):
+    with Sensor(args.user) as sensor:
+        draw(0, 1, "Touch the sensor", True)
+        status = sensor.run("VerifyStart", "VerifyStop", GLib.Variant("(s)", ("any",)),
+                            "VerifyStatus",
+                            lambda s: draw(int(s == "verify-match"), 1, hint(s)))
+    return 0 if status == "verify-match" else 1
+
+
+def list_fingers(args):
+    fingers = Sensor(args.user).fingers()
+    print("\n".join(fingers) if fingers else "No finger is enrolled. Run: sigil enroll")
+    return 0
+
+
+def delete(args):
+    with Sensor(args.user) as sensor:
+        sensor.call("DeleteEnrolledFinger", GLib.Variant("(s)", (args.finger,)))
+    print(f"Deleted {args.finger}.")
+    return 0
+
+
+def output(*command):
+    try:
+        return subprocess.run(command, capture_output=True, text=True, timeout=20).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+
+
+def usb_sensor():
+    root = "/sys/bus/usb/devices"
+    for name in os.listdir(root):
+        try:
+            ids = tuple(open(f"{root}/{name}/{f}").read().strip() for f in ("idVendor", "idProduct"))
+        except OSError:
+            continue
+        if ids == SENSOR:
+            return True
+    return False
+
+
+def doctor(args):
+    ok = True
+
+    def check(passed, title, detail, optional=False):
+        nonlocal ok
+        ok = ok and (passed or optional)
+        mark = good("✓") if passed else dim("○") if optional else bad("✗")
+        print(f"  {mark} {title:<22}{dim(detail)}", flush=True)
+        return passed
+
+    found = usb_sensor()
+    check(found, "Sensor", "USB 1c7a:0584" if found else "1c7a:0584 is not connected")
+    check(os.path.exists(LIBRARY), "Driver", LIBRARY if os.path.exists(LIBRARY)
+          else "not installed, run scripts/install.sh")
+    start = time.monotonic()
+    try:
+        sensor = Sensor(args.user)
+        name = sensor.property("name")
+        check(True, "fprintd", name)
+        pid = output("systemctl", "show", "-P", "Environment", "fprintd.service")
+        check("/opt/sigil/lib" in pid, "Driver in use", "fprintd is set up to load it"
+              if "/opt/sigil/lib" in pid else "fprintd uses another libfprint")
+        with sensor:
+            # Opening the device fails unless the whole SDCP handshake verifies
+            took = (time.monotonic() - start) * 1000
+            check(True, "Secure connection", f"sensor is authentic, ready after {took:.0f} ms")
+            fingers = sensor.fingers()
+        check(bool(fingers), "Enrolled fingers",
+              ", ".join(fingers) if fingers else "none yet, run: sigil enroll", optional=True)
+    except (Failure, GLib.Error) as error:
+        check(False, "fprintd", str(error))
+    try:
+        pam = open("/etc/pam.d/common-auth").read()
+    except OSError:
+        pam = ""
+    active = any(module in line for line in pam.splitlines() if not line.lstrip().startswith("#")
+                 for module in ("pam_fprintd", "pam_fingwit"))
+    check(active, "Login with a finger", "enabled in PAM" if active
+          else "off, see README on how to enable it", optional=True)
+    return 0 if ok else 1
+
+
+def demo(_args):
+    """The enroll screen without a sensor."""
+    title = "SIMULATION, no sensor is used"
+    draw(0, 20, title, True)
+    for stage in range(1, 21):
+        time.sleep(0.25)
+        draw(stage, 20, title + (": stage %d of 20" % stage))
+    return 0
+
+
+def main():
+    parser = argparse.ArgumentParser(prog="sigil", description=__doc__)
+    parser.add_argument("--user", default="" if os.geteuid() else getpass.getuser(),
+                        help="act for another user (needs authorization)")
+    commands = parser.add_subparsers(dest="command", required=True)
+    for name, function, text in (
+            ("doctor", doctor, "check everything from the USB port to PAM"),
+            ("enroll", enroll, "teach the sensor a finger"),
+            ("verify", verify, "check a finger"),
+            ("list", list_fingers, "list enrolled fingers"),
+            ("delete", delete, "forget a finger"),
+            ("demo", demo, "show the enroll screen, simulated")):
+        command = commands.add_parser(name, help=text, description=text)
+        command.set_defaults(function=function)
+        if name == "enroll":
+            command.add_argument("finger", nargs="?", choices=FINGERS, default=FINGERS[0],
+                                 metavar="FINGER", help=f"one of: {', '.join(FINGERS)}")
+        if name == "delete":
+            command.add_argument("finger", choices=FINGERS, metavar="FINGER")
+    args = parser.parse_args()
+    try:
+        return args.function(args)
+    except (Failure, GLib.Error) as error:
+        print(bad(str(error)), file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        return 130
+
+
+if __name__ == "__main__":
+    sys.exit(main())

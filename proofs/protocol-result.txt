@@ -1,0 +1,4 @@
+this driver                     PROVED  every match is genuine and fresh
+claim signatures not verified   BROKEN  anyone can fake a match (expected)
+prints not bound to a sensor    BROKEN  anyone can fake a match (expected)
+connection reused               BROKEN  old answers can be replayed (expected)

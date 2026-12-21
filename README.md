@@ -1,0 +1,110 @@
+# sigil
+
+**Fingerprint login on Linux for the Egis / LighTuning `1c7a:0584` sensor** (Acer Swift 14 and others), with a machine-checked protocol core.
+
+![demo](docs/demo.gif)
+
+This sensor does not work with released versions of libfprint. Without Microsoft's Secure Device Connection Protocol (SDCP) it goes through the motions of enrolling a finger and then silently forgets it. sigil is a set of patches for libfprint that makes it work, installed next to your distribution's files instead of over them.
+
+- **Works with what you have.** `fprintd`, GNOME and KDE settings, Linux Mint's Fingwit, `sudo` and the lock screen all use it as is.
+- **Checks that the sensor is genuine.** Each time a finger is requested, the sensor has to prove its identity with a certificate chain that ends at Microsoft, and then sign the match with a key that exists for this one request.
+- **Knows your sensor.** A print is bound to the key of the sensor that enrolled it. Another one, even of the same model, is refused.
+- **Leaves Windows alone.** Fingers enrolled with Windows Hello live on the same chip. sigil does not delete them. If you enroll a finger that Windows already knows, it is used right away, after a single touch. Removing it in Windows then removes it here too.
+- **Proven where it counts.** See [what is proven, and what is not](#what-is-proven-and-what-is-not).
+
+## Status
+
+| | |
+|---|---|
+| Tested on real hardware | Acer Swift SF14-51, sensor firmware 9050.2.4.15, Linux Mint 22.2, fprintd 1.94.3 |
+| Handshake, authentication of the sensor, cancelling, unplugging | tested on the sensor, [see the log](docs/hardware-test.md) |
+| Enrolling and matching a finger | tested by replaying the recorded traffic of a sibling sensor (`1c7a:0582`). **Not yet confirmed with a finger on `0584`** |
+
+Other sensors of the family (`0582`, `0586`, `0587`, `05a1`, ...) are handled by the same driver, but I have none of them to test.
+
+## Install
+
+Check that you have the sensor: `lsusb -d 1c7a:0584`
+
+On Ubuntu 24.04, Linux Mint 22 and their relatives:
+
+```sh
+sudo apt install fprintd libpam-fprintd git meson ninja-build gcc pkg-config \
+  libgusb-dev libgudev-1.0-dev libssl-dev libpixman-1-dev libcairo2-dev \
+  libgirepository1.0-dev gobject-introspection python3-gi
+git clone https://github.com/cufelix/sigil && cd sigil
+scripts/install.sh
+sigil doctor
+```
+
+The only things added to your system are `/opt/sigil`, a link in `/usr/local/bin` and a [drop-in](https://www.freedesktop.org/software/systemd/man/latest/systemd.unit.html) that tells `fprintd` where to find the library. This build only contains the driver for this family of sensors.
+
+`scripts/uninstall.sh` removes it all again.
+
+## Use
+
+```sh
+sigil enroll                      # right index finger
+sigil enroll left-index-finger
+sigil verify
+sigil list
+sigil delete left-index-finger
+sigil doctor                      # checks everything from the USB port to PAM
+```
+
+Then turn on fingerprint login. **Keep a root shell open while you do this**, so that you can undo it.
+
+- Linux Mint: open *Fingerprints* (Fingwit) and switch it on.
+- Others: run `sudo pam-auth-update` and select *Fingerprint authentication*.
+
+Your password keeps working. After a reboot you may still have to type it once: it is what decrypts your keyring or your home directory, and a fingerprint can not do that.
+
+## What is proven, and what is not
+
+"Proven" means that a tool has covered every possible case within the stated bounds, not that many cases were tried.
+
+**The protocol** ([model](proofs/sdcp.pv.in), checked with ProVerif). For an attacker who controls the USB cable, can forge, drop and replay every message, and opens any number of connections and owns the same model of sensor: when the host accepts a finger, the sensor that enrolled it has matched that very template, during that connection, once per acceptance.
+
+**The parser** ([proofs](proofs/proto.c), checked with CBMC on the [C file](patches/0003-feat-rework-egismoc-for-shared-sensors.patch) that the driver is built from). For every response up to 4096 bytes: no access outside the buffer and no integer overflow. The parts of a handshake cover the message exactly. An error is never mistaken for "no fingers enrolled". The rule that decides about deletion only allows it for templates marked as enrolled by this computer.
+
+Both proofs have been shown to be able to fail. The model finds the attack when signature checks are removed, when prints are not bound to their sensor, or when connections are reused. Each claim about the parser is also checked for being reachable.
+
+**Not proven:**
+
+- *How well the sensor recognizes fingers.* Matching happens inside the chip, in closed firmware. Its error rates are up to the manufacturer.
+- *The rest of the software:* the state machine of the driver, libfprint, OpenSSL, fprintd, PAM and the kernel. These parts are tested, not proven.
+- *That the model equals the code.* The model assumes perfect cryptography and honest firmware, and a person wrote it by reading the code.
+- *Enrolling.* The sensor that is connected while you enroll is the one that will be trusted. If somebody swapped it before that, you enroll with theirs.
+
+More in [proofs/README.md](proofs/README.md).
+
+## Check it yourself
+
+```sh
+scripts/build.sh test
+meson test -C .work/build fpi-sdcp egismoc   # unit tests, replay of a real sensor
+proofs/run.sh                                # needs cbmc, takes about 8 minutes
+proofs/protocol.sh                           # needs ProVerif 2.05
+sudo tests/stress.py                         # real sensor, no finger needed
+```
+
+Erasing the whole sensor is refused unless `EGISMOC_ALLOW_CLEAR_STORAGE=1` is set for fprintd. Do not run the `custom.py` scripts of libfprint on a sensor that you share with Windows. They erase it.
+
+## How it works
+
+```
+ sudo, lock screen ─ PAM ─ fprintd ─ libfprint + sigil ─ USB ─ sensor
+                                       │                         │
+                                       ├── new key, random ─────▶│
+                                       │◀── certificate, signed keys, MAC
+                                       ├── "who is this?" ──────▶│ matches the finger
+                                       │◀── template ID, MAC ────┤ on the chip
+```
+
+The firmware expects the challenge in the last step to be all zeros, so a recorded answer could be replayed for as long as a connection lasts. That is why sigil makes a new connection for each request. It takes about 50 ms.
+
+## Credits and license
+
+The driver is based on work by [Joshua Grisham](https://github.com/joshuagrisham), who reverse engineered these sensors and wrote the original `egismoc` driver and SDCP support, and by Benjamin Berg and the other authors of [libfprint](https://fprint.freedesktop.org/). sigil builds on their unmerged [merge request 547](https://gitlab.freedesktop.org/libfprint/libfprint/-/merge_requests/547).
+
+LGPL 2.1 or later, like libfprint. Not affiliated with Egis, Acer or Microsoft.
